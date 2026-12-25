@@ -33,6 +33,12 @@ import kotlin.math.abs
 
 class KaiOverlayService : Service() {
 
+    companion object {
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
     private lateinit var wm: WindowManager
     private lateinit var container: FrameLayout
     private lateinit var webView: WebView
@@ -67,6 +73,7 @@ class KaiOverlayService : Service() {
         val density = resources.displayMetrics.density
         val sizePx = (230 * density).toInt()
 
+        val dm = resources.displayMetrics
         params = WindowManager.LayoutParams(
             sizePx, sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -74,8 +81,8 @@ class KaiOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 120
-            y = 500
+            x = ((dm.widthPixels - sizePx) / 2).coerceAtLeast(0)
+            y = (dm.heightPixels * 0.32f).toInt()
         }
 
         container = FrameLayout(this).apply {
@@ -150,6 +157,14 @@ class KaiOverlayService : Service() {
         }
 
         wm.addView(container, params)
+        isRunning = true
+        mainHandler.postDelayed({
+            val hasKey = getSharedPreferences("kai_prefs", MODE_PRIVATE).getString("gemini_key", "").orEmpty().isNotBlank()
+            showBubble(
+                if (hasKey) "Woof! Tap me to talk, double-tap for zoomies."
+                else "Woof! Tap me to talk. Add a free Gemini key in Kai for smart replies."
+            )
+        }, 1600)
     }
 
     private fun triggerScreenZoomies() {
@@ -211,22 +226,40 @@ class KaiOverlayService : Service() {
 
     private fun handleQuery(text: String) {
         val key = getSharedPreferences("kai_prefs", MODE_PRIVATE).getString("gemini_key", "") ?: ""
+        val tools = DeviceTools(this)
         if (key.isBlank()) {
-            showBubble("Open Kai app and add your Gemini API key first.")
+            val local = tools.runLocalCommand(text)
+            respond(
+                local ?: DeviceTools.KaiReply(
+                    "head_tilt",
+                    "I can do basic commands offline. Add a free Gemini key in the Kai app for smart replies."
+                )
+            )
             return
         }
         showBubble("...")
         Thread {
-            val reply = DeviceTools(this).askGemini(key, text)
-            mainHandler.post {
-                if (reply.mood == "zoomies") {
-                    triggerScreenZoomies()
-                } else {
-                    runJs("window.setState('${reply.mood}'); window.playKaiSound();")
-                }
-                showBubble(reply.text)
+            var reply = try {
+                tools.askGemini(key, text)
+            } catch (e: Exception) {
+                DeviceTools.KaiReply("head_tilt", "Something went wrong. Check your Gemini key in the Kai app.")
             }
+            // If Gemini is unreachable/offline, still handle basic commands locally.
+            if (reply.text.startsWith("I couldn't reach") || reply.text.startsWith("Could not reach") || reply.text.startsWith("Something went wrong")) {
+                val local = tools.runLocalCommand(text)
+                if (local != null) reply = local
+            }
+            mainHandler.post { respond(reply) }
         }.start()
+    }
+
+    private fun respond(reply: DeviceTools.KaiReply) {
+        if (reply.mood == "zoomies") {
+            triggerScreenZoomies()
+        } else {
+            runJs("window.setState('${reply.mood}'); window.playKaiSound();")
+        }
+        showBubble(reply.text)
     }
 
     private fun showBubble(msg: String) {
@@ -248,6 +281,7 @@ class KaiOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         mainHandler.removeCallbacksAndMessages(null)
         try { wm.removeView(container) } catch (_: Exception) {}
         speechRecognizer?.destroy()

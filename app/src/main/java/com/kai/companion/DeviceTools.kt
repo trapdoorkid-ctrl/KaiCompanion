@@ -12,10 +12,107 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 class DeviceTools(private val context: Context) {
 
     data class KaiReply(val mood: String, val text: String)
+
+    /**
+     * Works offline (no Gemini key): common commands are matched locally so Kai can
+     * open apps, set timers/alarms, toggle the flashlight, control music and navigate.
+     * Returns null when the request needs Gemini's understanding.
+     */
+    fun runLocalCommand(text: String): KaiReply? {
+        val q = text.lowercase(Locale.getDefault()).trim().trim('.', '!', '?')
+        if (q.isEmpty()) return null
+
+        if (Regex("\\b(hello|hi|hey|hiya|good morning|good afternoon|good evening|how are you|who are you|what's your name|good boy|good dog)\\b").containsMatchIn(q)) {
+            return KaiReply("happy_greeting", "Woof! I'm Kai, your Shiba buddy. Ask me to open an app, set a timer, or turn on the flashlight.")
+        }
+        if (Regex("\\b(goodbye|bye|see you|quiet|stop talking|be quiet)\\b").containsMatchIn(q)) {
+            return KaiReply("idle", "Okay, I'll be right here.")
+        }
+
+        if (q.contains("flashlight") || q.contains("torch")) {
+            val off = Regex("\\b(off|disable|stop|kill)\\b").containsMatchIn(q)
+            return local("toggle_flashlight", JSONObject().put("enabled", (!off).toString()), if (off) "idle" else "tippy_taps")
+        }
+
+        Regex("\\b(\\d+)\\s*(second|seconds|sec|secs|minute|minutes|min|mins)\\s*(timer|countdown)\\b").find(q)?.let { m ->
+            return setLocalTimer(m.groupValues[1].toIntOrNull() ?: 1, m.groupValues[2])
+        }
+        Regex("\\b(?:timer|countdown)\\s*(?:for|of)?\\s*(\\d+)\\s*(second|seconds|sec|secs|minute|minutes|min|mins)\\b").find(q)?.let { m ->
+            return setLocalTimer(m.groupValues[1].toIntOrNull() ?: 1, m.groupValues[2])
+        }
+
+        Regex("\\balarm\\s*(?:for|at)?\\s*(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\b").find(q)?.let { m ->
+            var hour = m.groupValues[1].toIntOrNull() ?: 7
+            val minute = m.groupValues[2].toIntOrNull() ?: 0
+            val half = m.groupValues[3]
+            if (half == "pm" && hour < 12) hour += 12
+            if (half == "am" && hour == 12) hour = 0
+            if (hour in 0..23 && minute in 0..59) {
+                return local("set_alarm", JSONObject().put("hour", hour).put("minute", minute).put("label", "Kai Alarm"), "tippy_taps")
+            }
+        }
+
+        if (Regex("\\b(next (song|track)|skip (song|track))\\b").containsMatchIn(q)) {
+            return local("media_control", JSONObject().put("action", "next"), "tippy_taps")
+        }
+        if (Regex("\\b(previous|last) (song|track)\\b").containsMatchIn(q)) {
+            return local("media_control", JSONObject().put("action", "previous"), "tippy_taps")
+        }
+        if (Regex("\\b(play|pause|resume|stop)\\s+(music|song|audio|playback)\\b").containsMatchIn(q)) {
+            return local("media_control", JSONObject().put("action", "play_pause"), "happy_greeting")
+        }
+
+        if (Regex("\\b(read (my |the )?screen|what('s| is) on (my |the )?screen)\\b").containsMatchIn(q)) {
+            return local("read_screen", JSONObject(), "head_tilt")
+        }
+        if (Regex("\\b(take (a )?screenshot|screenshot)\\b").containsMatchIn(q)) {
+            return local("system_nav", JSONObject().put("action", "screenshot"), "tippy_taps")
+        }
+        if (Regex("\\b(go home|home screen|press home)\\b").containsMatchIn(q)) {
+            return local("system_nav", JSONObject().put("action", "home"), "walk")
+        }
+        if (Regex("\\b(go back|press back)\\b").containsMatchIn(q)) {
+            return local("system_nav", JSONObject().put("action", "back"), "walk")
+        }
+        if (Regex("\\b(recent apps|show recents|recent tasks)\\b").containsMatchIn(q)) {
+            return local("system_nav", JSONObject().put("action", "recents"), "walk")
+        }
+        if (Regex("\\b(open|show) notifications\\b").containsMatchIn(q)) {
+            return local("system_nav", JSONObject().put("action", "notifications"), "tippy_taps")
+        }
+
+        Regex("^(?:open|launch|start)\\s+(.+)$").find(q)?.let { m ->
+            val appName = m.groupValues[1].replace(Regex("\\b(the|app)\\b"), "").trim()
+            if (appName.isNotEmpty()) {
+                val r = safeExecute("open_app", JSONObject().put("app_name", appName))
+                return KaiReply(if (r.startsWith("Opened")) "walk" else "head_tilt", r)
+            }
+        }
+        return null
+    }
+
+    private fun setLocalTimer(amount: Int, unit: String): KaiReply {
+        val seconds = if (unit.startsWith("min")) amount * 60 else amount
+        return local("set_timer", JSONObject().put("seconds", seconds).put("label", "Kai Timer"), "tippy_taps")
+    }
+
+    private fun local(tool: String, args: JSONObject, mood: String): KaiReply {
+        val result = safeExecute(tool, args)
+        val failed = result.startsWith("Could not") || result.startsWith("No ") || result.startsWith("Accessibility") ||
+            result.startsWith("Unknown") || result.startsWith("Requires") || result.startsWith("Cannot")
+        return KaiReply(if (failed) "head_tilt" else mood, result)
+    }
+
+    private fun safeExecute(tool: String, args: JSONObject): String = try {
+        executeTool(tool, args)
+    } catch (e: Exception) {
+        "Could not do that: ${e.message ?: e.javaClass.simpleName}"
+    }
 
     fun askGemini(apiKey: String, userMessage: String): KaiReply {
         val systemPrompt = """
@@ -81,11 +178,7 @@ Keep replies short and warm (1-2 sentences).
 
             val fnName = fnCall.getString("name")
             val fnArgs = fnCall.optJSONObject("args") ?: JSONObject()
-            val result = try {
-                executeTool(fnName, fnArgs)
-            } catch (e: Exception) {
-                "Could not do that: ${e.message ?: e.javaClass.simpleName}"
-            }
+            val result = safeExecute(fnName, fnArgs)
 
             contents.put(
                 JSONObject().put("role", "user").put(
@@ -132,15 +225,19 @@ Keep replies short and warm (1-2 sentences).
         return when (name) {
             "open_app" -> openAppByName(args.optString("app_name"))
             "set_timer" -> {
-                val mins = args.optString("minutes", "1").toIntOrNull() ?: 1
+                val explicitSeconds = args.optInt("seconds", -1)
+                val seconds = if (explicitSeconds > 0) explicitSeconds else {
+                    (args.optString("minutes", "1").toIntOrNull() ?: 1) * 60
+                }
                 val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                    putExtra(AlarmClock.EXTRA_LENGTH, mins * 60)
+                    putExtra(AlarmClock.EXTRA_LENGTH, seconds)
                     putExtra(AlarmClock.EXTRA_MESSAGE, args.optString("label", "Kai Timer"))
                     putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
-                "Timer set for $mins minute(s)."
+                val label = if (seconds >= 60 && seconds % 60 == 0) "${seconds / 60} minute(s)" else "$seconds second(s)"
+                "Timer set for $label."
             }
             "set_alarm" -> {
                 val h = args.optString("hour", "8").toIntOrNull() ?: 8
