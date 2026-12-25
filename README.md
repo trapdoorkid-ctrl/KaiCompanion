@@ -48,7 +48,7 @@ Open the **Kai** app and tap **Optional: Enable Screen Control**, then turn on K
 - Native Android overlay with transparent WebGL (`KaiOverlayService`).
 - Voice input through Android SpeechRecognizer; no text-to-speech.
 - Gemini 2.5 Flash tool calling for advanced replies.
-- Real Kai bark/whine audio clips under `assets/sounds`.
+- Real Kai bark/whine audio clips under `app/src/main/assets/sounds/`. Every audio file in that folder (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.aac`, `.opus`, `.flac`) is auto-detected at runtime; filenames containing `bark`/`excited`/`awoo`, `whine`/`happy`, `huff`/`sass`, or `pant`/`soft` are preferred for the matching mood, and any other filename still gets used as a fallback.
 - Bundled Three.js 0.170.0, so the model and animations load without a CDN.
 - Android Gradle Plugin 8.6.1, Gradle 8.9, Kotlin 2.0.20, compileSdk 35, minSdk 26.
 

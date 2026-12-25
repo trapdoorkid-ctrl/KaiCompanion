@@ -20,6 +20,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -100,6 +101,10 @@ class KaiOverlayService : Service() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
+            addJavascriptInterface(object {
+                @JavascriptInterface
+                fun getSoundFiles(): String = this@KaiOverlayService.soundFilesJson()
+            }, "KaiAndroid")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                     return assetLoader.shouldInterceptRequest(request.url)
@@ -167,12 +172,32 @@ class KaiOverlayService : Service() {
         }, 1600)
     }
 
+    private fun soundFilesJson(): String {
+        val audioExt = setOf("wav", "mp3", "m4a", "ogg", "aac", "opus", "flac")
+        val names = try {
+            assets.list("sounds")?.filter { n ->
+                audioExt.contains(n.substringAfterLast('.', "").lowercase(Locale.US))
+            }?.sorted() ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return org.json.JSONArray(names).toString()
+    }
+
+    private fun soundForMood(mood: String): String = when (mood) {
+        "happy_greeting", "airplane_ears", "walk" -> "whine_happy"
+        "tippy_taps", "zoomies" -> "bark_excited"
+        "head_tilt" -> "huff_sass"
+        "idle" -> "pant_soft"
+        else -> "bark_excited"
+    }
+
     private fun triggerScreenZoomies() {
         val screenW = resources.displayMetrics.widthPixels
         val startX = params.x
         val maxX = (screenW - params.width).coerceAtLeast(100)
 
-        runJs("window.setState('zoomies'); window.setFacing(1); window.playKaiSound();")
+        runJs("window.setState('zoomies'); window.setFacing(1); window.playKaiSound('bark_excited');")
 
         val anim = ValueAnimator.ofInt(startX, maxX, 20, startX).apply {
             duration = 3600
@@ -192,7 +217,7 @@ class KaiOverlayService : Service() {
     }
 
     private fun startListening() {
-        runJs("window.setState('head_tilt'); window.playKaiSound();")
+        runJs("window.setState('head_tilt'); window.playKaiSound('bark_excited');")
         showBubble("Listening...")
 
         mainHandler.post {
@@ -257,7 +282,7 @@ class KaiOverlayService : Service() {
         if (reply.mood == "zoomies") {
             triggerScreenZoomies()
         } else {
-            runJs("window.setState('${reply.mood}'); window.playKaiSound();")
+            runJs("window.setState('${reply.mood}'); window.playKaiSound('${soundForMood(reply.mood)}');")
         }
         showBubble(reply.text)
     }

@@ -53,10 +53,31 @@
     const _q = new THREE.Quaternion();
     const _qa = new THREE.Quaternion();
 
-    const soundFiles = ['sounds/bark1.wav', 'sounds/bark2.wav', 'sounds/whine1.wav'];
-    window.playKaiSound = () => {
-      const f = soundFiles[Math.floor(Math.random() * soundFiles.length)];
-      const a = new Audio(f);
+    // Every audio file dropped into assets/sounds/ is auto-detected (any name, any format).
+    // Mood types pick the best filename match first, then fall back to any sound in the folder.
+    const soundPriority = {
+      bark_excited: ['bark_excited', 'excited', 'awoo', 'bark', 'woof'],
+      whine_happy: ['whine_happy', 'happy', 'whine', 'whimper', 'awoo', 'bark'],
+      huff_sass: ['huff_sass', 'sass', 'huff', 'grunt', 'sigh', 'sniff'],
+      pant_soft: ['pant_soft', 'soft', 'pant', 'breath', 'sigh', 'huff']
+    };
+    let allSounds = [];
+    try {
+      const detected = JSON.parse(window.KaiAndroid.getSoundFiles());
+      if (Array.isArray(detected)) allSounds = detected.filter(f => typeof f === 'string');
+    } catch (_) {}
+    if (!allSounds.length) allSounds = ['bark1.wav', 'bark2.wav', 'whine1.wav', 'huff.wav', 'sigh.wav', 'sniff.wav'];
+
+    window.playKaiSound = (type = 'bark_excited') => {
+      const priority = soundPriority[type] || soundPriority.bark_excited;
+      let pool = [];
+      for (const key of priority) {
+        const matches = allSounds.filter(f => f.toLowerCase().includes(key));
+        if (matches.length) { pool = matches; break; }
+      }
+      if (!pool.length) pool = allSounds;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      const a = new Audio('sounds/' + encodeURIComponent(pick));
       a.playbackRate = 0.97 + Math.random() * 0.06;
       a.play().catch(() => {});
     };
