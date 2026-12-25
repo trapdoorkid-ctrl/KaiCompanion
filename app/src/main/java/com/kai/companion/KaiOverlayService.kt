@@ -41,6 +41,7 @@ class KaiOverlayService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastTapTime = 0L
+    private val hideBubbleRunnable = Runnable { bubble.visibility = View.GONE }
 
     override fun onCreate() {
         super.onCreate()
@@ -232,8 +233,8 @@ class KaiOverlayService : Service() {
         mainHandler.post {
             bubble.text = msg
             bubble.visibility = View.VISIBLE
-            mainHandler.removeCallbacksAndMessages("hide_bubble")
-            mainHandler.postDelayed({ bubble.visibility = View.GONE }, "hide_bubble", 6000)
+            mainHandler.removeCallbacks(hideBubbleRunnable)
+            mainHandler.postDelayed(hideBubbleRunnable, 6000)
         }
     }
 
@@ -247,6 +248,7 @@ class KaiOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
         try { wm.removeView(container) } catch (_: Exception) {}
         speechRecognizer?.destroy()
     }

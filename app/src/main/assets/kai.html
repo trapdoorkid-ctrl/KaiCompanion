@@ -9,8 +9,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+        "three": "./vendor/three.module.js",
+        "three/addons/": "./vendor/jsm/"
       }
     }
   </script>
@@ -40,8 +40,18 @@
     let kaiRoot, mixer, walkAction;
     const b = {};
     const rest = new Map();
-    let state = 'idle';
+    const currentPose = new Map();
+    let bones = {};
+    let state = new URLSearchParams(location.search).get('state') || 'idle';
     let targetYaw = 0.25;
+
+    // Kai V2 is authored about 45° diagonally in glTF model space (Y-up).
+    // These anatomical axes let the procedural animation work on the real 30-bone rig.
+    const AXIS_UP = new THREE.Vector3(0, 1, 0);
+    const AXIS_FWD = new THREE.Vector3(0.67, 0, 0.74).normalize();
+    const AXIS_SIDE = new THREE.Vector3().crossVectors(AXIS_UP, AXIS_FWD).normalize(); // Kai's left
+    const _q = new THREE.Quaternion();
+    const _qa = new THREE.Quaternion();
 
     const soundFiles = ['sounds/bark1.wav', 'sounds/bark2.wav', 'sounds/whine1.wav'];
     window.playKaiSound = () => {
@@ -57,20 +67,50 @@
       else targetYaw = 0.25;
     };
 
+    function startWalkAction(mode) {
+      if (!walkAction) return;
+      walkAction.timeScale = mode === 'zoomies' ? 1.75 : 1.0;
+      walkAction.reset().fadeIn(mode === 'zoomies' ? 0.18 : 0.25).play();
+    }
+
+    function resetProceduralPose() {
+      currentPose.clear();
+      for (const bone of Object.values(bones)) {
+        if (bone && rest.has(bone)) bone.quaternion.copy(rest.get(bone));
+      }
+    }
+
     window.setState = (next) => {
+      const wasWalking = state === 'walk' || state === 'zoomies';
       state = next;
-      if (walkAction) {
-        if (next === 'zoomies') {
-          walkAction.timeScale = 1.75;
-          walkAction.reset().fadeIn(0.2).play();
-        } else if (next === 'walk') {
-          walkAction.timeScale = 1.0;
-          walkAction.reset().fadeIn(0.25).play();
+      const isWalking = state === 'walk' || state === 'zoomies';
+      if (isWalking) {
+        if (!wasWalking || !walkAction || !walkAction.isRunning()) {
+          resetProceduralPose();
+          startWalkAction(state);
         } else {
-          walkAction.fadeOut(0.25);
+          walkAction.timeScale = state === 'zoomies' ? 1.75 : 1.0;
         }
+      } else if (walkAction && walkAction.isRunning()) {
+        walkAction.fadeOut(0.22);
       }
     };
+
+    function applyPose(bone, target, dt, speed = 10) {
+      if (!bone || !rest.has(bone)) return;
+      const cur = currentPose.get(bone) || { f: 0, s: 0, u: 0 };
+      const k = 1 - Math.exp(-dt * speed);
+      cur.f += ((target.f || 0) - cur.f) * k;
+      cur.s += ((target.s || 0) - cur.s) * k;
+      cur.u += ((target.u || 0) - cur.u) * k;
+      currentPose.set(bone, cur);
+
+      _q.identity();
+      if (Math.abs(cur.f) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_FWD, cur.f));   // roll / head tilt
+      if (Math.abs(cur.s) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_SIDE, cur.s));  // pitch / play-bow / paw lift
+      if (Math.abs(cur.u) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_UP, cur.u));    // yaw / tail wag
+      bone.quaternion.copy(rest.get(bone)).premultiply(_q);
+    }
 
     new GLTFLoader().load('kai.glb', (gltf) => {
       kaiRoot = new THREE.Group();
@@ -88,85 +128,157 @@
       model.traverse((o) => {
         if (o.isBone) {
           b[o.name] = o;
-          rest.set(o, o.rotation.clone());
+          rest.set(o, o.quaternion.clone());
         }
       });
+
+      const pick = (...names) => {
+        for (const n of names) if (b[n]) return b[n];
+        return null;
+      };
+      bones = {
+        chest: pick('chest'),
+        spine: pick('spine2', 'spine_02'),
+        neck: pick('neck1'),
+        head: pick('head'),
+        earL: pick('ear.L', 'ear_L'),
+        earR: pick('ear.R', 'ear_R'),
+        tail1: pick('tail1', 'tail_02'),
+        tail2: pick('tail3', 'tail2'),
+        tail3: pick('tail_03'),
+        clavL: pick('clavicle.L', 'clavicleL'),
+        clavR: pick('clavicle.R', 'clavicleR'),
+        foreL: pick('frontLwr.L', 'frontLwrL'),
+        foreR: pick('frontLwr.R', 'frontLwrR'),
+        wristL: pick('frontHorselink.L', 'frontHorselinkL'),
+        wristR: pick('frontHorselink.R', 'frontHorselinkR'),
+        toeL: pick('frontToe.L', 'frontToeL'),
+        toeR: pick('frontToe.R', 'frontToeR'),
+      };
 
       if (gltf.animations.length > 0) {
         mixer = new THREE.AnimationMixer(model);
         const clip = gltf.animations.find(a => a.name === 'Walking') || gltf.animations[0];
         walkAction = mixer.clipAction(clip);
+        walkAction.setLoop(THREE.LoopRepeat, Infinity);
       }
-    });
 
-    function lerpBone(bone, axis, targetOffset, speed) {
-      if (!bone) return;
-      const base = rest.get(bone)[axis];
-      bone.rotation[axis] = THREE.MathUtils.lerp(bone.rotation[axis], base + targetOffset, speed);
-    }
+      // Handle a state that was set while the model was still loading.
+      if (state === 'walk' || state === 'zoomies') {
+        resetProceduralPose();
+        startWalkAction(state);
+      }
+      window.kaiModelReady = true;
+    }, undefined, (err) => {
+      console.error('Kai GLB load failed:', err);
+    });
 
     const clock = new THREE.Clock();
     function animate() {
       requestAnimationFrame(animate);
       const dt = Math.min(clock.getDelta(), 0.05);
       const t = clock.elapsedTime;
-      const s = Math.min(1, dt * 8);
 
       if (mixer) mixer.update(dt);
 
       if (kaiRoot) {
-        kaiRoot.rotation.y = THREE.MathUtils.lerp(kaiRoot.rotation.y, targetYaw, dt * 7);
+        kaiRoot.rotation.y += (targetYaw - kaiRoot.rotation.y) * (1 - Math.exp(-dt * 7));
 
-        // Smooth natural tail wag
-        const wagSpeed = (state === 'tippy_taps' || state === 'happy_greeting') ? 12 : state === 'zoomies' ? 14 : 4.5;
-        lerpBone(b.tail2, 'z', Math.sin(t * wagSpeed) * 0.22, s);
-        lerpBone(b.tail_02, 'z', Math.sin(t * wagSpeed + 0.5) * 0.26, s);
+        const walking = state === 'walk' || state === 'zoomies';
+        let bob = 0;
 
-        if (state === 'idle' || state === 'walk') {
-          lerpBone(b.chest, 'x', Math.sin(t * 2) * 0.025, s);
-          lerpBone(b.neck1, 'x', 0, s);
-          lerpBone(b.head, 'z', Math.sin(t * 0.8) * 0.05, s);
-          lerpBone(b.clavicleL, 'x', 0, s);
-          lerpBone(b.frontLwrL, 'x', 0, s);
-          lerpBone(b.clavicleR, 'x', 0, s);
-          lerpBone(b.frontLwrR, 'x', 0, s);
-          kaiRoot.position.y = THREE.MathUtils.lerp(kaiRoot.position.y, 0, s);
+        if (!walking) {
+          // Relaxed idle defaults.
+          let chest = { s: Math.sin(t * 2) * 0.024 };
+          let spine = { s: Math.sin(t * 2 + 0.4) * 0.010 };
+          let neck = { f: Math.sin(t * 0.8) * 0.018 };
+          let head = { f: Math.sin(t * 0.8) * 0.05, s: -Math.sin(t * 2) * 0.012 };
+          let earL = {};
+          let earR = {};
+          let clavL = {}, clavR = {}, foreL = {}, foreR = {}, wristL = {}, wristR = {}, toeL = {}, toeR = {};
+
+          const excited = state === 'happy_greeting' || state === 'airplane_ears' || state === 'tippy_taps';
+          const wagSpeed = excited ? 12 : state === 'head_tilt' ? 6 : 4.5;
+          const wagAmp = state === 'happy_greeting' || state === 'airplane_ears' ? 0.32 : state === 'tippy_taps' ? 0.26 : state === 'head_tilt' ? 0.16 : 0.14;
+
+          // Real V2 tail chain: tail1 -> tail3 -> tail_03, wagged around the up axis.
+          let tail1 = { u: Math.sin(t * wagSpeed) * wagAmp };
+          let tail2 = { u: Math.sin(t * wagSpeed - 0.55) * wagAmp * 1.12 };
+          let tail3 = { u: Math.sin(t * wagSpeed - 1.10) * wagAmp * 1.20 };
+
+          if (state === 'happy_greeting' || state === 'airplane_ears') {
+            // Natural Shiba play-bow: chest dips, head lifts + tilts affectionately, front legs stay planted.
+            chest = { s: 0.165 + Math.sin(t * 5) * 0.022 };
+            spine = { s: -0.035 };
+            head = { s: -0.235 + Math.sin(t * 5) * 0.018, f: Math.sin(t * 3.5) * 0.14 + 0.11, u: Math.sin(t * 1.75) * 0.055 };
+            clavL = { s: -0.15 };
+            clavR = { s: -0.15 };
+            foreL = { s: -0.035 };
+            foreR = { s: -0.035 };
+            earL = { f: Math.sin(t * 6) * 0.035 };
+            earR = { f: -Math.sin(t * 6) * 0.035 };
+            bob = Math.abs(Math.sin(t * 5)) * 0.025;
+          } else if (state === 'tippy_taps') {
+            // Alternating front-paw lifts, folding at shoulder, elbow, wrist and toe.
+            const tapL = Math.max(0, Math.sin(t * 14));
+            const tapR = Math.max(0, -Math.sin(t * 14));
+            chest = { s: 0.035 + Math.sin(t * 7) * 0.012 };
+            spine = { s: -0.012 };
+            clavL = { s: -tapL * 0.20 };
+            foreL = { s: tapL * 0.55 };
+            wristL = { s: tapL * 0.20 };
+            toeL = { s: tapL * 0.16 };
+            clavR = { s: -tapR * 0.20 };
+            foreR = { s: tapR * 0.55 };
+            wristR = { s: tapR * 0.20 };
+            toeR = { s: tapR * 0.16 };
+            head = { f: Math.sin(t * 7) * 0.085, s: -0.055 * Math.max(tapL, tapR), u: Math.sin(t * 3.5) * 0.045 };
+            earL = { f: Math.sin(t * 14) * 0.03 };
+            earR = { f: -Math.sin(t * 14) * 0.03 };
+            bob = Math.abs(Math.sin(t * 14)) * 0.032;
+          } else if (state === 'head_tilt') {
+            // Curious head tilt around the forward axis; no neck bone needed.
+            chest = { s: Math.sin(t * 2) * 0.018, f: 0.045 };
+            spine = { s: 0 };
+            head = { f: 0.32 + Math.sin(t * 1.2) * 0.025, s: -0.055, u: 0.035 };
+            earL = { f: 0.045 };
+            earR = { f: -0.025 };
+            tail1 = { u: Math.sin(t * wagSpeed) * 0.16 };
+            tail2 = { u: Math.sin(t * wagSpeed - 0.55) * 0.18 };
+            tail3 = { u: Math.sin(t * wagSpeed - 1.10) * 0.20 };
+            bob = 0;
+          }
+
+          // Old 26-bone rig compatibility: share a little motion with neck1 if present.
+          if (bones.neck && (state === 'happy_greeting' || state === 'airplane_ears' || state === 'head_tilt' || state === 'tippy_taps')) {
+            neck = { f: (head.f || 0) * 0.35, s: (head.s || 0) * 0.35, u: (head.u || 0) * 0.35 };
+          } else if (state === 'idle' || !state) {
+            neck = { f: Math.sin(t * 0.8) * 0.018 };
+          }
+
+          applyPose(bones.chest, chest, dt);
+          applyPose(bones.spine, spine, dt);
+          applyPose(bones.neck, neck, dt);
+          applyPose(bones.head, head, dt, 11);
+          applyPose(bones.earL, earL, dt, 12);
+          applyPose(bones.earR, earR, dt, 12);
+          applyPose(bones.tail1, tail1, dt, 14);
+          applyPose(bones.tail2, tail2, dt, 14);
+          applyPose(bones.tail3, tail3, dt, 14);
+          applyPose(bones.clavL, clavL, dt, 16);
+          applyPose(bones.clavR, clavR, dt, 16);
+          applyPose(bones.foreL, foreL, dt, 16);
+          applyPose(bones.foreR, foreR, dt, 16);
+          applyPose(bones.wristL, wristL, dt, 16);
+          applyPose(bones.wristR, wristR, dt, 16);
+          applyPose(bones.toeL, toeL, dt, 16);
+          applyPose(bones.toeR, toeR, dt, 16);
+        } else if (state === 'zoomies') {
+          // Real baked Walking animation at 1.75x drives the legs; Android moves Kai across the screen.
+          bob = Math.abs(Math.sin(t * 16)) * 0.035;
         }
 
-        else if (state === 'happy_greeting' || state === 'airplane_ears') {
-          // Natural Shiba happy play-bow & affectionate head tilt (no distorted face bones)
-          lerpBone(b.chest, 'x', 0.18, s);
-          lerpBone(b.neck1, 'x', -0.15, s);
-          lerpBone(b.head, 'z', Math.sin(t * 3.5) * 0.12 + 0.12, s);
-          kaiRoot.position.y = THREE.MathUtils.lerp(kaiRoot.position.y, Math.abs(Math.sin(t * 5)) * 0.025, s);
-        }
-
-        else if (state === 'tippy_taps') {
-          // Smooth multi-joint alternating paw taps
-          const tapL = Math.max(0, Math.sin(t * 14));
-          const tapR = Math.max(0, -Math.sin(t * 14));
-          lerpBone(b.clavicleL, 'x', tapL * 0.35, s * 1.5);
-          lerpBone(b.frontLwrL, 'x', -tapL * 0.45, s * 1.5);
-          lerpBone(b.frontHorselinkL, 'x', tapL * 0.3, s * 1.5);
-
-          lerpBone(b.clavicleR, 'x', tapR * 0.35, s * 1.5);
-          lerpBone(b.frontLwrR, 'x', -tapR * 0.45, s * 1.5);
-          lerpBone(b.frontHorselinkR, 'x', tapR * 0.3, s * 1.5);
-
-          lerpBone(b.head, 'z', Math.sin(t * 7) * 0.08, s);
-          kaiRoot.position.y = THREE.MathUtils.lerp(kaiRoot.position.y, Math.abs(Math.sin(t * 14)) * 0.04, s);
-        }
-
-        else if (state === 'head_tilt') {
-          lerpBone(b.neck1, 'z', 0.2, s);
-          lerpBone(b.head, 'z', 0.28, s);
-        }
-
-        else if (state === 'zoomies') {
-          // Real baked Walking animation drives the legs while Android moves Kai across the screen
-          lerpBone(b.chest, 'x', 0.08, s);
-          kaiRoot.position.y = Math.abs(Math.sin(t * 16)) * 0.04;
-        }
+        kaiRoot.position.y += (bob - kaiRoot.position.y) * (1 - Math.exp(-dt * 12));
       }
 
       renderer.render(scene, camera);

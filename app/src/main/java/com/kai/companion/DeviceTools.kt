@@ -49,7 +49,11 @@ Keep replies short and warm (1-2 sentences).
                 .put("tools", tools)
                 .put("contents", contents)
 
-            val resp = postGemini(apiKey, body)
+            val resp = try {
+                postGemini(apiKey, body)
+            } catch (e: Exception) {
+                return KaiReply("head_tilt", "I couldn't reach Gemini. Check the internet connection and API key.")
+            }
             val candidate = resp.optJSONArray("candidates")?.optJSONObject(0)
                 ?: return KaiReply("head_tilt", "Could not reach Gemini right now.")
 
@@ -77,7 +81,11 @@ Keep replies short and warm (1-2 sentences).
 
             val fnName = fnCall.getString("name")
             val fnArgs = fnCall.optJSONObject("args") ?: JSONObject()
-            val result = executeTool(fnName, fnArgs)
+            val result = try {
+                executeTool(fnName, fnArgs)
+            } catch (e: Exception) {
+                "Could not do that: ${e.message ?: e.javaClass.simpleName}"
+            }
 
             contents.put(
                 JSONObject().put("role", "user").put(
