@@ -1,0 +1,255 @@
+package com.kai.companion
+
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.webkit.WebViewAssetLoader
+import java.util.Locale
+import kotlin.math.abs
+
+class KaiOverlayService : Service() {
+
+    private lateinit var wm: WindowManager
+    private lateinit var container: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var bubble: TextView
+    private lateinit var params: WindowManager.LayoutParams
+    private var speechRecognizer: SpeechRecognizer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastTapTime = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        startNotification()
+        setupOverlay()
+    }
+
+    private fun startNotification() {
+        val chId = "kai_overlay"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(chId, "Kai Companion", NotificationManager.IMPORTANCE_LOW))
+        val notif = NotificationCompat.Builder(this, chId)
+            .setContentTitle("Kai is hanging out")
+            .setContentText("Tap Kai to speak, double-tap for zoomies")
+            .setSmallIcon(android.R.drawable.sym_def_app_icon)
+            .build()
+        startForeground(101, notif)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun setupOverlay() {
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val density = resources.displayMetrics.density
+        val sizePx = (230 * density).toInt()
+
+        params = WindowManager.LayoutParams(
+            sizePx, sizePx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 120
+            y = 500
+        }
+
+        container = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = "Kai Shiba Inu Assistant. Tap to talk, double-tap for zoomies, or drag to move."
+        }
+
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    return assetLoader.shouldInterceptRequest(request.url)
+                }
+            }
+            loadUrl("https://appassets.androidplatform.net/assets/kai.html")
+        }
+
+        bubble = TextView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(0xEEFFFFFF.toInt())
+            setTextColor(0xFF111827.toInt())
+            textSize = 12f
+            setPadding(24, 14, 24, 14)
+        }
+
+        container.addView(webView, FrameLayout.LayoutParams(-1, -1))
+        container.addView(bubble, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+
+        var initX = 0; var initY = 0
+        var touchX = 0f; var touchY = 0f
+        var moved = false
+
+        webView.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initX = params.x; initY = params.y
+                    touchX = ev.rawX; touchY = ev.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - touchX).toInt()
+                    val dy = (ev.rawY - touchY).toInt()
+                    if (abs(dx) > 12 || abs(dy) > 12) moved = true
+                    params.x = initX + dx
+                    params.y = initY + dy
+                    safeUpdateLayout()
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapTime < 350) {
+                            triggerScreenZoomies()
+                        } else {
+                            startListening()
+                        }
+                        lastTapTime = now
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        wm.addView(container, params)
+    }
+
+    private fun triggerScreenZoomies() {
+        val screenW = resources.displayMetrics.widthPixels
+        val startX = params.x
+        val maxX = (screenW - params.width).coerceAtLeast(100)
+
+        runJs("window.setState('zoomies'); window.setFacing(1); window.playKaiSound();")
+
+        val anim = ValueAnimator.ofInt(startX, maxX, 20, startX).apply {
+            duration = 3600
+            interpolator = AccelerateDecelerateInterpolator()
+            var prev = startX
+            addUpdateListener { va ->
+                val cur = va.animatedValue as Int
+                if (cur > prev + 4) runJs("window.setFacing(1);")
+                else if (cur < prev - 4) runJs("window.setFacing(-1);")
+                prev = cur
+                params.x = cur
+                safeUpdateLayout()
+            }
+        }
+        anim.start()
+        mainHandler.postDelayed({ runJs("window.setState('idle'); window.setFacing(0);") }, 3700)
+    }
+
+    private fun startListening() {
+        runJs("window.setState('head_tilt'); window.playKaiSound();")
+        showBubble("Listening...")
+
+        mainHandler.post {
+            speechRecognizer?.destroy()
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onResults(results: Bundle?) {
+                        val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                        if (!spoken.isNullOrBlank()) handleQuery(spoken)
+                    }
+                    override fun onError(error: Int) {
+                        runJs("window.setState('happy_greeting');")
+                        showBubble("Tap me anytime to talk!")
+                    }
+                    override fun onReadyForSpeech(p0: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(p0: Float) {}
+                    override fun onBufferReceived(p0: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onPartialResults(p0: Bundle?) {}
+                    override fun onEvent(p0: Int, p1: Bundle?) {}
+                })
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            }
+            speechRecognizer?.startListening(intent)
+        }
+    }
+
+    private fun handleQuery(text: String) {
+        val key = getSharedPreferences("kai_prefs", MODE_PRIVATE).getString("gemini_key", "") ?: ""
+        if (key.isBlank()) {
+            showBubble("Open Kai app and add your Gemini API key first.")
+            return
+        }
+        showBubble("...")
+        Thread {
+            val reply = DeviceTools(this).askGemini(key, text)
+            mainHandler.post {
+                if (reply.mood == "zoomies") {
+                    triggerScreenZoomies()
+                } else {
+                    runJs("window.setState('${reply.mood}'); window.playKaiSound();")
+                }
+                showBubble(reply.text)
+            }
+        }.start()
+    }
+
+    private fun showBubble(msg: String) {
+        mainHandler.post {
+            bubble.text = msg
+            bubble.visibility = View.VISIBLE
+            mainHandler.removeCallbacksAndMessages("hide_bubble")
+            mainHandler.postDelayed({ bubble.visibility = View.GONE }, "hide_bubble", 6000)
+        }
+    }
+
+    private fun runJs(js: String) {
+        mainHandler.post { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun safeUpdateLayout() {
+        try { wm.updateViewLayout(container, params) } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try { wm.removeView(container) } catch (_: Exception) {}
+        speechRecognizer?.destroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
