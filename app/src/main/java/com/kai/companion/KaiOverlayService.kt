@@ -21,8 +21,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.webkit.JavascriptInterface
-import android.app.KeyguardManager
-import android.view.GestureDetector
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -51,11 +49,6 @@ class KaiOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastTapTime = 0L
     private val hideBubbleRunnable = Runnable { bubble.visibility = View.GONE }
-    private var pettingGestureDetector: GestureDetector? = null
-    private var isPetting = false
-        private var sidebarView: WebView? = null
-    private var isSidebarOpen = false
-    private var sidebarParams: WindowManager.LayoutParams? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -77,19 +70,6 @@ class KaiOverlayService : Service() {
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun setupOverlay() {
-                pettingGestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-                if (abs(dx) > 15) {
-                    if (!isPetting) {
-                        isPetting = true
-                        runJs("window.setState('happy_greeting'); window.playKaiSound('whine_happy');")
-                        showBubble("*Happy Whines*")
-                        mainHandler.postDelayed({ isPetting = false }, 2000)
-                    }
-                }
-                return false
-            }
-        })
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val density = resources.displayMetrics.density
         val sizePx = (230 * density).toInt()
@@ -148,9 +128,7 @@ class KaiOverlayService : Service() {
         var touchX = 0f; var touchY = 0f
         var moved = false
 
-                webView.setOnTouchListener { _, ev ->
-            pettingGestureDetector?.onTouchEvent(ev)
-            when (ev.action) {
+        webView.setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initX = params.x; initY = params.y
@@ -158,16 +136,12 @@ class KaiOverlayService : Service() {
                     moved = false
                     true
                 }
-                                MotionEvent.ACTION_MOVE -> {
+                MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - touchX).toInt()
                     val dy = (ev.rawY - touchY).toInt()
                     if (abs(dx) > 12 || abs(dy) > 12) moved = true
-                    if (dx < -150 && !isSidebarOpen) toggleSidebar() // Swipe left to open
                     params.x = initX + dx
                     params.y = initY + dy
-                    safeUpdateLayout()
-                    true
-                }
                     safeUpdateLayout()
                     true
                 }
@@ -340,82 +314,3 @@ class KaiOverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
-    private fun setupSidebar() {
-        val dm = resources.displayMetrics
-        val sw = (dm.widthPixels * 0.85).toInt()
-        sidebarParams = WindowManager.LayoutParams(
-            sw, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = -sw // Start offscreen
-        }
-
-        sidebarView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            setBackgroundColor(0xFF111827.toInt())
-            webViewClient = WebViewClient()
-            loadUrl("https://appassets.androidplatform.net/assets/dashboard.html")
-        }
-    }
-
-    private fun toggleSidebar() {
-        if (sidebarView?.parent == null) {
-            setupSidebar()
-            wm.addView(sidebarView, sidebarParams)
-        }
-        val sw = sidebarParams?.width ?: 0
-        isSidebarOpen = !isSidebarOpen
-        val startX = if (isSidebarOpen) -sw else 0
-        val endX = if (isSidebarOpen) 0 else -sw
-        
-        ValueAnimator.ofInt(startX, endX).apply {
-            duration = 300
-            addUpdateListener { va ->
-                sidebarParams?.x = va.animatedValue as Int
-                if (sidebarView?.parent != null) wm.updateViewLayout(sidebarView, sidebarParams)
-            }
-            start()
-        }
-    }
-    private fun showConfirmDialog(msg: String, onConfirm: () -> Unit) {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xEE111827.toInt())
-            setPadding(40, 40, 40, 40)
-            gravity = Gravity.CENTER
-        }
-        val tv = TextView(this).apply {
-            text = msg
-            setTextColor(Color.WHITE)
-            textSize = 16f
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 40, 0, 0)
-        }
-        val btnCancel = Button(this).apply { text = "Cancel" }
-        val btnOk = Button(this).apply { text = "Allow" }
-        
-        row.addView(btnCancel)
-        row.addView(btnOk)
-        root.addView(tv)
-        root.addView(row)
-        
-        val p = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        )
-        wm.addView(root, p)
-        
-        btnCancel.setOnClickListener { wm.removeView(root) }
-        btnOk.setOnClickListener {
-            wm.removeView(root)
-            onConfirm()
-        }
-    }
