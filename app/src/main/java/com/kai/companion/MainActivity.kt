@@ -15,6 +15,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -30,7 +31,7 @@ class MainActivity : AppCompatActivity() {
     private var overlaySettingsLaunched = false
     private var waitingForAppSettings = false
 
-    private val micLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    private val micLauncher: ActivityResultLauncher<String> = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             // Continue automatically to the floating-app permission.
             continueSetup(true)
@@ -47,7 +48,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val overlayLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+    private val overlayLauncher: ActivityResultLauncher<Intent> = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         continueSetup(false)
     }
 
