@@ -1,4 +1,4 @@
-﻿package com.kai.companion
+package com.kai.companion
 
 import android.Manifest
 import android.content.Intent
