@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body { margin: 0; padding: 0; background: #111; color: white; font-family: sans-serif; height: 100vh; display: flex; flex-direction: column; }
+    iframe { flex: 1; border: none; width: 100%; }
+    .tabs { display: flex; background: #1f2937; height: 48px; }
+    .tab { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: bold; cursor: pointer; border-bottom: 2px solid transparent; }
+    .tab.active { border-bottom-color: #3b82f6; color: #3b82f6; background: #374151; }
+  </style>
+</head>
+<body>
+  <div class="tabs">
+    <div id="tab_agent" class="tab active">Agent</div>
+    <div id="tab_shiba" class="tab">Shiba</div>
+  </div>
+  <iframe id="frame" src="https://kaidashboard.ai.studio/"></iframe>
+
+  <script>
+    const frame = document.getElementById('frame');
+    const tabAgent = document.getElementById('tab_agent');
+    const tabShiba = document.getElementById('tab_shiba');
+
+    tabAgent.onclick = () => {
+        tabAgent.classList.add('active');
+        tabShiba.classList.remove('active');
+        frame.src = "https://kaidashboard.ai.studio/";
+    };
+
+    tabShiba.onclick = () => {
+        tabShiba.classList.add('active');
+        tabAgent.classList.remove('active');
+        frame.src = "https://kaidashboard.ai.studio/shiba"; // Placeholder for Shiba tab
+    };
+  </script>
+</body>
+</html>

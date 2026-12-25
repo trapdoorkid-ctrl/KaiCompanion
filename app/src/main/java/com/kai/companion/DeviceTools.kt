@@ -27,6 +27,9 @@ class DeviceTools(private val context: Context) {
         val q = text.lowercase(Locale.getDefault()).trim().trim('.', '!', '?')
         if (q.isEmpty()) return null
 
+        // Memory / Mom Mode
+        MemoryStore.checkSpecialPhrase(q)?.let { return it }
+
         if (Regex("\\b(hello|hi|hey|hiya|good morning|good afternoon|good evening|how are you|who are you|what's your name|good boy|good dog)\\b").containsMatchIn(q)) {
             return KaiReply("happy_greeting", "Woof! I'm Kai, your Shiba buddy. Ask me to open an app, set a timer, or turn on the flashlight.")
         }

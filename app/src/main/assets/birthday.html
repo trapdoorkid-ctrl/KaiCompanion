@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body { margin: 0; padding: 0; background: #111; color: white; font-family: sans-serif; overflow: hidden; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+    #cake { font-size: 80px; position: relative; cursor: pointer; transition: transform 0.2s; }
+    #candles { position: absolute; top: -40px; left: 0; right: 0; display: flex; justify-content: center; gap: 10px; font-size: 40px; }
+    .flame { color: #ffcc00; animation: flicker 0.1s infinite alternate; }
+    @keyframes flicker { from { transform: scale(1); opacity: 0.8; } to { transform: scale(1.1); opacity: 1; } }
+    #msg { font-size: 24px; margin-top: 40px; padding: 20px; font-weight: bold; color: #fde68a; min-height: 100px; }
+    #slideshow { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: black; z-index: 100; }
+    #slideshow img, #slideshow video { width: 100%; height: 100%; object-fit: contain; }
+    #finale { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: black; z-index: 200; }
+    #balloons { position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="balloons"></div>
+  <div id="cake_container">
+    <div id="cake">🎂<div id="candles"><span class="flame">🔥</span><span class="flame">🔥</span><span class="flame">🔥</span></div></div>
+    <div id="msg">Happy Birthday, Kai!<br><span style="font-size: 18px; color: #93c5fd;">Blow on the microphone to blow out the candles!</span></div>
+    <div style="margin-top: 20px; font-style: italic; color: #aaa;">"With love, B"</div>
+  </div>
+
+  <div id="slideshow"><img id="slide_img" src="" /><video id="slide_vid" src="" playsinline></video></div>
+  <video id="finale" src="finale.mp4" playsinline></video>
+
+  <script>
+    let shibaGang = [];
+    try { shibaGang = JSON.parse(window.KaiBday.getShibaGang()); } catch(_) {}
+    
+    function playBark() {
+        try {
+            const sounds = JSON.parse(window.KaiBday.getSoundFiles());
+            const barks = sounds.filter(s => s.includes('bark'));
+            const pick = barks.length ? barks[Math.floor(Math.random()*barks.length)] : sounds[0];
+            if(pick) new Audio('sounds/' + encodeURIComponent(pick)).play();
+        } catch(_) {}
+    }
+
+    window.blowOut = () => {
+      document.querySelectorAll('.flame').forEach(f => f.style.display = 'none');
+      document.getElementById('msg').innerHTML = "YAAAAAY!<br>Happy Birthday Buddo!";
+      playBark();
+      setTimeout(startSlideshow, 2500);
+    };
+
+    document.getElementById('cake').onclick = window.blowOut;
+
+    function startSlideshow() {
+      if(!shibaGang.length) { startFinale(); return; }
+      window.KaiBday.markShown();
+      const ss = document.getElementById('slideshow');
+      ss.style.display = 'block';
+      let idx = 0;
+      
+      function nextSlide() {
+        if(idx >= shibaGang.length) { startFinale(); return; }
+        const file = shibaGang[idx];
+        const isVid = file.endsWith('.mp4');
+        const img = document.getElementById('slide_img');
+        const vid = document.getElementById('slide_vid');
+        
+        if(isVid) {
+            img.style.display = 'none';
+            vid.style.display = 'block';
+            vid.src = 'shiba_gang/' + encodeURIComponent(file);
+            vid.onended = () => { idx++; nextSlide(); };
+            vid.play().catch(() => { idx++; nextSlide(); });
+        } else {
+            vid.style.display = 'none';
+            img.style.display = 'block';
+            img.src = 'shiba_gang/' + encodeURIComponent(file);
+            setTimeout(() => { idx++; nextSlide(); }, 3000);
+        }
+      }
+      nextSlide();
+    }
+
+    function startFinale() {
+        const f = document.getElementById('finale');
+        f.style.display = 'block';
+        f.play();
+        f.onended = () => {
+            document.body.innerHTML = "<div style='padding:40px'>Happy Birthday Kai!<br><br>Love you buddy.</div>";
+        };
+    }
+  </script>
+</body>
+</html>
