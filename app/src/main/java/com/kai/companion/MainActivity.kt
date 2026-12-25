@@ -197,11 +197,11 @@ class MainActivity : AppCompatActivity() {
         if (!Settings.canDrawOverlays(this)) {
             if (auto && !overlaySettingsLaunched) {
                 overlaySettingsLaunched = true
-                statusText.text = "Step 2 of 2: turn on "Allow display over other apps" for Kai, then press Back."
+                statusText.text = "Step 2 of 2: turn on \"Allow display over other apps\" for Kai, then press Back."
                 openOverlaySettings()
             } else {
                 showNeeds(
-                    "Kai needs "Display over other apps" to float on your screen. Tap below, turn it on for Kai, then press Back.",
+                    "Kai needs \"Display over other apps\" to float on your screen. Tap below, turn it on for Kai, then press Back.",
                     "Open Floating App Setting"
                 ) {
                     overlaySettingsLaunched = true
@@ -221,16 +221,16 @@ class MainActivity : AppCompatActivity() {
     private fun openAppSettings() {
         waitingForAppSettings = true
         try {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:")))
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_SETTINGS))
         }
     }
 
     private fun openOverlaySettings() {
-        Toast.makeText(this, "Turn on "Allow display over other apps" for Kai, then press Back.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Turn on \"Allow display over other apps\" for Kai, then press Back.", Toast.LENGTH_LONG).show()
         try {
-            overlayLauncher.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:")))
+            overlayLauncher.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         } catch (_: Exception) {
             overlayLauncher.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
         }
