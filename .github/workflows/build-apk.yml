@@ -17,7 +17,7 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Build Debug APK
-        run: ./gradlew assembleDebug
+        run: gradle assembleDebug
         continue-on-error: false
       - name: Upload APK
         uses: actions/upload-artifact@v4
