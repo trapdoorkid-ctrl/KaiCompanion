@@ -17,9 +17,19 @@ Android does not allow apps to grant Microphone or overlay permission silently, 
 
 ## Use Kai
 
+### Sidebar dashboard (always docked on the right)
+
+- A slim dashboard panel is always visible on the right edge of the screen, with Kai's current activity, mood bar, and one-tap actions: **Talk**, **Pet**, **Zoomies**, **Wander**, **Sniff**, **Sit**, **Nap**, **Stretch**, **Open Full Dashboard**, and **Send Kai to Sleep**.
+- Tap the orange **paw tab** on the panel's left edge to collapse it into a small edge handle; tap the handle again to slide it back out.
+- **Open Full Dashboard** launches the full-screen dashboard (`dashboard.html`).
+- Kai keeps himself in the area to the left of the sidebar while he wanders.
+
+### Natural Shiba behaviors
+
 - **Tap Kai** -> speak a command.
-- **Double-tap Kai** -> zoomies across the whole screen using the baked Walking animation at 1.75x.
+- **Double-tap Kai** -> zoomies across the screen using the baked Walking animation at 1.75x.
 - **Drag Kai** -> move him anywhere.
+- **Leave him alone** -> he acts like a real Shiba: after a few seconds of no touch he wanders to a random spot, sniffs the ground, sits and watches, stretches, shakes off, perks his ears at noises, and curls up on the ground for a nap (with breathing, ear flicks and a big wake-up stretch). Touching him interrupts whatever he is doing and wakes him up.
 
 ### Basic voice commands (work offline, no API key)
 
