@@ -44,6 +44,7 @@
     let bones = {};
     let state = new URLSearchParams(location.search).get('state') || 'idle';
     let targetYaw = 0.25;
+    let lowerNow = 0;
 
     // Kai V2 is authored about 45° diagonally in glTF model space (Y-up).
     // These anatomical axes let the procedural animation work on the real 30-bone rig.
@@ -59,7 +60,11 @@
       bark_excited: ['bark_excited', 'excited', 'awoo', 'bark', 'woof'],
       whine_happy: ['whine_happy', 'happy', 'whine', 'whimper', 'awoo', 'bark'],
       huff_sass: ['huff_sass', 'sass', 'huff', 'grunt', 'sigh', 'sniff'],
-      pant_soft: ['pant_soft', 'soft', 'pant', 'breath', 'sigh', 'huff']
+      pant_soft: ['pant_soft', 'soft', 'pant', 'breath', 'sigh', 'huff'],
+      sniff: ['sniff'],
+      sigh: ['sigh'],
+      paw: ['paw'],
+      wag: ['wag']
     };
     let allSounds = [];
     try {
@@ -78,7 +83,7 @@
       if (!pool.length) pool = allSounds;
       const pick = pool[Math.floor(Math.random() * pool.length)];
       const a = new Audio('sounds/' + encodeURIComponent(pick));
-      a.playbackRate = 0.97 + Math.random() * 0.06;
+      a.playbackRate = 0.94 + Math.random() * 0.12;
       a.play().catch(() => {});
     };
 
@@ -88,9 +93,14 @@
       else targetYaw = 0.25;
     };
 
+    const isMovingState = (s) => s === 'walk' || s === 'zoomies' || s === 'sniff_walk';
+
+    // How far the whole body sinks toward the ground for low poses.
+    const lowerTargets = { nap: -0.38, sit: -0.22, stretch: -0.12, sniff_ground: -0.07 };
+
     function startWalkAction(mode) {
       if (!walkAction) return;
-      walkAction.timeScale = mode === 'zoomies' ? 1.75 : 1.0;
+      walkAction.timeScale = mode === 'zoomies' ? 1.75 : mode === 'sniff' ? 0.48 : 1.0;
       walkAction.reset().fadeIn(mode === 'zoomies' ? 0.18 : 0.25).play();
     }
 
@@ -102,20 +112,21 @@
     }
 
     window.setState = (next) => {
-      const wasWalking = state === 'walk' || state === 'zoomies';
+      const wasWalking = isMovingState(state);
       state = next;
-      const isWalking = state === 'walk' || state === 'zoomies';
-      if (isWalking) {
+      const walking = isMovingState(state);
+      if (walking) {
         if (!wasWalking || !walkAction || !walkAction.isRunning()) {
           resetProceduralPose();
-          startWalkAction(state);
+          startWalkAction(state === 'zoomies' ? 'zoomies' : state === 'sniff_walk' ? 'sniff' : 'walk');
         } else {
-          walkAction.timeScale = state === 'zoomies' ? 1.75 : 1.0;
+          walkAction.timeScale = state === 'zoomies' ? 1.75 : state === 'sniff_walk' ? 0.48 : 1.0;
         }
       } else if (walkAction && walkAction.isRunning()) {
         walkAction.fadeOut(0.22);
       }
     };
+    window.getKaiState = () => state;
 
     function applyPose(bone, target, dt, speed = 10) {
       if (!bone || !rest.has(bone)) return;
@@ -128,7 +139,7 @@
 
       _q.identity();
       if (Math.abs(cur.f) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_FWD, cur.f));   // roll / head tilt
-      if (Math.abs(cur.s) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_SIDE, cur.s));  // pitch / play-bow / paw lift
+      if (Math.abs(cur.s) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_SIDE, cur.s));  // pitch / play-bow / fold legs
       if (Math.abs(cur.u) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_UP, cur.u));    // yaw / tail wag
       bone.quaternion.copy(rest.get(bone)).premultiply(_q);
     }
@@ -158,6 +169,7 @@
         return null;
       };
       bones = {
+        hips: pick('hips'),
         chest: pick('chest'),
         spine: pick('spine2', 'spine_02'),
         neck: pick('neck1'),
@@ -175,6 +187,14 @@
         wristR: pick('frontHorselink.R', 'frontHorselinkR'),
         toeL: pick('frontToe.L', 'frontToeL'),
         toeR: pick('frontToe.R', 'frontToeR'),
+        rearUprL: pick('rearUpr.L', 'rearUprL'),
+        rearUprR: pick('rearUpr.R', 'rearUprR'),
+        rearLwrL: pick('rearLwr.L', 'rearLwrL'),
+        rearLwrR: pick('rearLwr.R', 'rearLwrR'),
+        rearHockL: pick('rearHorselink.L', 'rearHorselinkL'),
+        rearHockR: pick('rearHorselink.R', 'rearHorselinkR'),
+        rearFootL: pick('rearFoot.L', 'rearFootL'),
+        rearFootR: pick('rearFoot.R', 'rearFootR'),
       };
 
       if (gltf.animations.length > 0) {
@@ -185,9 +205,9 @@
       }
 
       // Handle a state that was set while the model was still loading.
-      if (state === 'walk' || state === 'zoomies') {
+      if (isMovingState(state)) {
         resetProceduralPose();
-        startWalkAction(state);
+        startWalkAction(state === 'zoomies' ? 'zoomies' : state === 'sniff_walk' ? 'sniff' : 'walk');
       }
       window.kaiModelReady = true;
     }, undefined, (err) => {
@@ -205,11 +225,14 @@
       if (kaiRoot) {
         kaiRoot.rotation.y += (targetYaw - kaiRoot.rotation.y) * (1 - Math.exp(-dt * 7));
 
-        const walking = state === 'walk' || state === 'zoomies';
+        const walking = isMovingState(state);
         let bob = 0;
+        const lowerTarget = lowerTargets[state] || 0;
+        lowerNow += (lowerTarget - lowerNow) * (1 - Math.exp(-dt * 4.5));
 
-        if (!walking) {
-          // Relaxed idle defaults.
+        if (!walking || state === 'sniff_walk') {
+          // Relaxed idle defaults. Every bone gets a default so poses blend back to rest.
+          let hips = {};
           let chest = { s: Math.sin(t * 2) * 0.024 };
           let spine = { s: Math.sin(t * 2 + 0.4) * 0.010 };
           let neck = { f: Math.sin(t * 0.8) * 0.018 };
@@ -217,6 +240,7 @@
           let earL = {};
           let earR = {};
           let clavL = {}, clavR = {}, foreL = {}, foreR = {}, wristL = {}, wristR = {}, toeL = {}, toeR = {};
+          let rearUprL = {}, rearUprR = {}, rearLwrL = {}, rearLwrR = {}, rearHockL = {}, rearHockR = {}, rearFootL = {}, rearFootR = {};
 
           const excited = state === 'happy_greeting' || state === 'airplane_ears' || state === 'tippy_taps';
           const wagSpeed = excited ? 12 : state === 'head_tilt' ? 6 : 4.5;
@@ -278,15 +302,125 @@
             tail1 = { u: Math.sin(t * 15) * 0.4 };
             tail2 = { u: Math.sin(t * 15 - 0.5) * 0.45 };
             tail3 = { u: Math.sin(t * 15 - 1.0) * 0.5 };
+          } else if (state === 'sniff_ground') {
+            // Nose to the floor, tail up, quick little sniffs left and right.
+            chest = { s: 0.18 + Math.sin(t * 3.2) * 0.015 };
+            spine = { s: 0.05 };
+            head = { s: 0.56 + Math.sin(t * 10) * 0.055, u: Math.sin(t * 3.1) * 0.24, f: 0.05 + Math.sin(t * 2.2) * 0.04 };
+            clavL = { s: -0.10 };
+            clavR = { s: -0.10 };
+            foreL = { s: 0.22 };
+            foreR = { s: 0.22 };
+            earL = { f: 0.06 + Math.sin(t * 5) * 0.02 };
+            earR = { f: -0.05 - Math.sin(t * 5) * 0.02 };
+            tail1 = { u: Math.sin(t * 9) * 0.34 + 0.16 };
+            tail2 = { u: Math.sin(t * 9 - 0.5) * 0.38 + 0.14 };
+            tail3 = { u: Math.sin(t * 9 - 1.0) * 0.42 };
+            bob = Math.sin(t * 10) * 0.004;
+          } else if (state === 'sniff_walk') {
+            // Slow, nose-down sniff patrol. Legs come from the baked Walking clip; head/tail overridden here.
+            chest = { s: 0.06 };
+            spine = {};
+            head = { s: 0.54 + Math.sin(t * 9) * 0.05, u: Math.sin(t * 3.4) * 0.18, f: 0.04 };
+            earL = { f: 0.05 };
+            earR = { f: -0.03 };
+            tail1 = { u: Math.sin(t * 8) * 0.30 + 0.24 };
+            tail2 = { u: Math.sin(t * 8 - 0.5) * 0.34 + 0.20 };
+            tail3 = { u: Math.sin(t * 8 - 1.0) * 0.38 };
+            bob = Math.abs(Math.sin(t * 4)) * 0.008;
+          } else if (state === 'nap') {
+            // Curled up on the ground: body sinks, legs tuck/fold, head rests low, slow breathing + ear flicks.
+            const breath = Math.sin(t * 1.35);
+            const twitch = Math.pow(Math.max(0, Math.sin(t * 0.31 + 0.7)), 22);
+            hips = { s: 0.05 };
+            chest = { s: 0.25 + breath * 0.018 };
+            spine = { s: 0.09 + breath * 0.008 };
+            head = { s: 0.36 + breath * 0.012, f: -0.14 + Math.sin(t * 0.42) * 0.015, u: 0.08 };
+            clavL = { s: -0.42 };
+            clavR = { s: -0.42 };
+            foreL = { s: -1.48 };
+            foreR = { s: -1.48 };
+            wristL = { s: 0.78 };
+            wristR = { s: 0.78 };
+            rearUprL = { s: -1.22 };
+            rearUprR = { s: -1.22 };
+            rearLwrL = { s: 1.62 };
+            rearLwrR = { s: 1.62 };
+            rearHockL = { s: -0.82 };
+            rearHockR = { s: -0.82 };
+            earL = { f: -0.12 + twitch * 0.26 };
+            earR = { f: 0.12 - twitch * 0.22 };
+            tail1 = { u: 0.22 + Math.sin(t * 1.1) * 0.05 };
+            tail2 = { u: 0.20 + Math.sin(t * 1.1 - 0.5) * 0.05 };
+            tail3 = { u: 0.18 + Math.sin(t * 1.1 - 1.0) * 0.06 };
+            bob = 0;
+          } else if (state === 'sit') {
+            // Sitting upright on his haunches, looking around, tail sweeping the floor.
+            hips = { s: -0.45 + Math.sin(t * 1.6) * 0.008 };
+            chest = { s: Math.sin(t * 2) * 0.02 };
+            spine = { s: 0.02 };
+            head = { s: 0.16 + Math.sin(t * 1.1) * 0.03, f: Math.sin(t * 0.7) * 0.05, u: Math.sin(t * 0.55) * 0.24 };
+            rearUprL = { s: -1.2 };
+            rearUprR = { s: -1.2 };
+            rearLwrL = { s: 1.8 };
+            rearLwrR = { s: 1.8 };
+            rearHockL = { s: -0.7 };
+            rearHockR = { s: -0.7 };
+            earL = { f: 0.03 + Math.sin(t * 1.1) * 0.02 };
+            earR = { f: -0.03 - Math.sin(t * 1.1) * 0.02 };
+            tail1 = { u: Math.sin(t * 3) * 0.22 + 0.1 };
+            tail2 = { u: Math.sin(t * 3 - 0.5) * 0.25 + 0.1 };
+            tail3 = { u: Math.sin(t * 3 - 1.0) * 0.28 };
+            bob = 0;
+          } else if (state === 'stretch') {
+            // Big morning stretch: front legs slide forward, chest down, tail up.
+            hips = { s: 0.20 };
+            chest = { s: 0.32 + Math.sin(t * 2.6) * 0.02 };
+            spine = { s: -0.09 };
+            head = { s: -0.50 + Math.sin(t * 2.6) * 0.03, f: 0.10 };
+            clavL = { s: -0.48 };
+            clavR = { s: -0.48 };
+            foreL = { s: -0.42 };
+            foreR = { s: -0.42 };
+            earL = { f: -0.05 };
+            earR = { f: 0.05 };
+            tail1 = { u: Math.sin(t * 11) * 0.32 };
+            tail2 = { u: Math.sin(t * 11 - 0.5) * 0.36 };
+            tail3 = { u: Math.sin(t * 11 - 1.0) * 0.40 };
+            bob = 0;
+          } else if (state === 'shake') {
+            // Whole-body shake-off.
+            const w = Math.sin(t * 32);
+            hips = { f: w * 0.14 };
+            chest = { f: -w * 0.22 };
+            spine = { f: w * 0.12 };
+            head = { f: -w * 0.26, s: 0.05 };
+            earL = { f: 0.25 + w * 0.18 };
+            earR = { f: -0.25 + w * 0.18 };
+            tail1 = { u: w * 0.30 };
+            tail2 = { u: w * 0.34 };
+            tail3 = { u: w * 0.38 };
+            bob = Math.abs(w) * 0.008;
+          } else if (state === 'alert') {
+            // Ears up, scanning left and right at whatever made a noise.
+            chest = { s: -0.04 + Math.sin(t * 2) * 0.015 };
+            head = { s: -0.12, u: Math.sin(t * 1.5) * 0.40, f: Math.sin(t * 0.75) * 0.09 };
+            earL = { f: 0.08 + Math.sin(t * 1.5) * 0.03 };
+            earR = { f: -0.05 - Math.sin(t * 1.5) * 0.03 };
+            tail1 = { u: Math.sin(t * 2.4) * 0.12 };
+            tail2 = { u: Math.sin(t * 2.4 - 0.5) * 0.14 };
+            tail3 = { u: Math.sin(t * 2.4 - 1.0) * 0.16 };
+            bob = 0;
+          } else if (state === 'idle' || !state) {
+            neck = { f: Math.sin(t * 0.8) * 0.018 };
           }
 
           // Old 26-bone rig compatibility: share a little motion with neck1 if present.
           if (bones.neck && (state === 'happy_greeting' || state === 'airplane_ears' || state === 'head_tilt' || state === 'tippy_taps')) {
             neck = { f: (head.f || 0) * 0.35, s: (head.s || 0) * 0.35, u: (head.u || 0) * 0.35 };
-          } else if (state === 'idle' || !state) {
-            neck = { f: Math.sin(t * 0.8) * 0.018 };
           }
 
+          applyPose(bones.hips, hips, dt, 7);
           applyPose(bones.chest, chest, dt);
           applyPose(bones.spine, spine, dt);
           applyPose(bones.neck, neck, dt);
@@ -296,20 +430,32 @@
           applyPose(bones.tail1, tail1, dt, 14);
           applyPose(bones.tail2, tail2, dt, 14);
           applyPose(bones.tail3, tail3, dt, 14);
-          applyPose(bones.clavL, clavL, dt, 16);
-          applyPose(bones.clavR, clavR, dt, 16);
-          applyPose(bones.foreL, foreL, dt, 16);
-          applyPose(bones.foreR, foreR, dt, 16);
-          applyPose(bones.wristL, wristL, dt, 16);
-          applyPose(bones.wristR, wristR, dt, 16);
+          applyPose(bones.clavL, clavL, dt, 9);
+          applyPose(bones.clavR, clavR, dt, 9);
+          applyPose(bones.foreL, foreL, dt, 9);
+          applyPose(bones.foreR, foreR, dt, 9);
+          applyPose(bones.wristL, wristL, dt, 11);
+          applyPose(bones.wristR, wristR, dt, 11);
           applyPose(bones.toeL, toeL, dt, 16);
           applyPose(bones.toeR, toeR, dt, 16);
+          applyPose(bones.rearUprL, rearUprL, dt, 8);
+          applyPose(bones.rearUprR, rearUprR, dt, 8);
+          applyPose(bones.rearLwrL, rearLwrL, dt, 9);
+          applyPose(bones.rearLwrR, rearLwrR, dt, 9);
+          applyPose(bones.rearHockL, rearHockL, dt, 10);
+          applyPose(bones.rearHockR, rearHockR, dt, 10);
+          applyPose(bones.rearFootL, rearFootL, dt, 12);
+          applyPose(bones.rearFootR, rearFootR, dt, 12);
         } else if (state === 'zoomies') {
           // Real baked Walking animation at 1.75x drives the legs; Android moves Kai across the screen.
           bob = Math.abs(Math.sin(t * 16)) * 0.035;
         }
 
-        kaiRoot.position.y += (bob - kaiRoot.position.y) * (1 - Math.exp(-dt * 12));
+        if (state === 'walk') {
+          bob = Math.abs(Math.sin(t * 9)) * 0.012;
+        }
+
+        kaiRoot.position.y += ((bob + lowerNow) - kaiRoot.position.y) * (1 - Math.exp(-dt * 9));
       }
 
       renderer.render(scene, camera);
