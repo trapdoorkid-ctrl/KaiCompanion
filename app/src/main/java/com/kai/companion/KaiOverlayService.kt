@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -28,22 +29,37 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.provider.Settings
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import java.util.Locale
 import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 
 class KaiOverlayService : Service() {
 
     companion object {
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var instance: KaiOverlayService? = null
             private set
     }
 
@@ -91,6 +107,14 @@ class KaiOverlayService : Service() {
     private var moveAnim: ValueAnimator? = null
     private var zoomiesAnim: ValueAnimator? = null
 
+    // Confirmation prompt (destructive taps) + JS speed/facing sync throttle
+    private var confirmView: View? = null
+    private var confirmLatch: CountDownLatch? = null
+    private var confirmTimeout: Runnable? = null
+    private var lastSyncJsAt = 0L
+    private var lastSentSpeedDp = -1f
+    private var lastTravelDir = 0
+
     private val behaviorRunnable = object : Runnable {
         override fun run() {
             mainHandler.postDelayed(this, 450)
@@ -100,6 +124,10 @@ class KaiOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
+        // Any destructive tap Kai tries gets routed through the on-screen
+        // "Kai wants to tap X — Do it / Cancel" prompt below.
+        KaiAccessibilityService.confirmHandler = { message -> requestConfirmation(message) }
         startNotification()
         refreshMetrics()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -209,6 +237,10 @@ class KaiOverlayService : Service() {
                     moved = false
                     dragging = false
                     interruptForTouch()
+                    // Kai looks toward where you touched him.
+                    val lookDx = ev.rawX - (params.x + params.width / 2f)
+                    val lookDy = ev.rawY - (params.y + params.height / 2f)
+                    runJs("window.setLook && window.setLook($lookDx, $lookDy);")
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -308,8 +340,10 @@ class KaiOverlayService : Service() {
     }
 
     private fun pushStatus() {
+        val controlOn = KaiAccessibilityService.instance != null
         val js = "window.updateSidebarStatus && window.updateSidebarStatus(" +
-            JSONObject.quote(currentActivity) + "," + JSONObject.quote(behavior) + ")"
+            JSONObject.quote(currentActivity) + "," + JSONObject.quote(behavior) + "," +
+            (if (controlOn) "true" else "false") + ")"
         sidebarWeb?.evaluateJavascript(js, null)
     }
 
@@ -384,6 +418,23 @@ class KaiOverlayService : Service() {
         val now = System.currentTimeMillis()
         lastTouchAt = now
         when (name) {
+            // Device control (same pipeline as voice commands)
+            "read_screen" -> voiceTextCommand("read my screen")
+            "screenshot" -> voiceTextCommand("take a screenshot")
+            "home" -> voiceTextCommand("go home")
+            "back" -> voiceTextCommand("go back")
+            "scroll_up" -> voiceTextCommand("scroll up")
+            "scroll_down" -> voiceTextCommand("scroll down")
+            "full_control" -> {
+                if (KaiAccessibilityService.instance != null) {
+                    showBubble("Full Device Control is ON — Kai can tap, swipe, scroll and type for you. Try: \"tap ...\", \"scroll down\", \"type ...\".")
+                } else {
+                    showBubble("Turn on Kai under Installed apps in Accessibility settings, then press Back — Kai will be able to control the phone.")
+                    try {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Exception) {}
+                }
+            }
             "talk" -> startListening()
             "pet" -> petKai()
             "zoomies" -> {
@@ -447,10 +498,147 @@ class KaiOverlayService : Service() {
         lastTouchAt = now
         behavior = "petting"
         currentActivity = "Getting pets"
-        runJs("window.setFacing(0); window.setState('happy_greeting'); window.playKaiSound('whine_happy'); window.setSpeed(0);")
+        runJs("window.setFacing(0); window.setState('happy_greeting'); window.setSpeed(0); window.playKaiSound('whine_happy');")
         showBubble("*happy tail wags*")
         behaviorUntil = now + 3200
         pushStatus()
+    }
+
+    // ---------------- Confirmation prompt for destructive taps ----------------
+
+    /**
+     * Blocks a background tool thread until the user taps Do it / Cancel on
+     * the floating prompt. Times out (deny) after 30 seconds. Wired into
+     * KaiAccessibilityService.confirmHandler in onCreate.
+     */
+    private fun requestConfirmation(message: String): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            // Never block the UI thread (buttons need it). Tools run on
+            // background threads, so this is only a defensive fallback.
+            showBubble("Kai wants to check something with you first — look for the prompt at the bottom.")
+            return false
+        }
+        val answer = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        confirmLatch = latch
+        val timeout = Runnable {
+            dismissConfirm()
+            latch.countDown()
+        }
+        confirmTimeout = timeout
+        mainHandler.post { showConfirm(message, answer, latch) }
+        mainHandler.postDelayed(timeout, 30000)
+        try {
+            latch.await(32, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        mainHandler.removeCallbacks(timeout)
+        confirmTimeout = null
+        confirmLatch = null
+        return answer.get()
+    }
+
+    private fun showConfirm(message: String, answer: AtomicBoolean, latch: CountDownLatch) {
+        dismissConfirm()
+        val pad = (14 * density).toInt()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                cornerRadius = 18 * density
+                setColor(0xF21C1712.toInt())
+                setStroke((2 * density).toInt(), 0xFFE8733A.toInt())
+            }
+        }
+        val text = TextView(this).apply {
+            text = "$message.\nThis could delete, buy or send something. Only tap Do it if that's really what you asked Kai for."
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(0, 0, 0, pad)
+        }
+        fun styledButton(label: String, bg: Int): Button = Button(this@KaiOverlayService).apply {
+            this.text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = 14 * density
+                setColor(bg)
+            }
+        }
+        val cancelBtn = styledButton("Cancel", 0xFF3A2F22.toInt()).apply {
+            setOnClickListener {
+                answer.set(false)
+                dismissConfirm()
+                latch.countDown()
+            }
+        }
+        val okBtn = styledButton("Do it", 0xFFE8733A.toInt()).apply {
+            setOnClickListener {
+                answer.set(true)
+                dismissConfirm()
+                latch.countDown()
+            }
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(cancelBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = pad / 2 })
+        row.addView(okBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = pad / 2 })
+        panel.addView(text)
+        panel.addView(row)
+        val width = (screenW - 32 * density).toInt().coerceAtLeast((240 * density).toInt())
+        val lp = WindowManager.LayoutParams(
+            width, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (26 * density).toInt()
+        }
+        try {
+            wm.addView(panel, lp)
+            confirmView = panel
+        } catch (_: Exception) {
+            latch.countDown() // deny if we cannot show the prompt
+        }
+    }
+
+    private fun dismissConfirm() {
+        val v = confirmView ?: return
+        confirmView = null
+        try {
+            wm.removeView(v)
+        } catch (_: Exception) {
+        }
+    }
+
+    // ---------------- Gait sync (Android movement <-> JS walk clip) ----------------
+
+    /** Throttled: tells the WebGL layer Kai's real speed/direction so stride matches. */
+    private fun syncGaitToJs(speedDpPerSec: Float, dirX: Float, dirY: Float) {
+        val now = System.currentTimeMillis()
+        if (now - lastSyncJsAt < 110) return
+        lastSyncJsAt = now
+        val dx = dirX.toFloat()
+        val dy = dirY.toFloat()
+        // kai.html v2 (22-clip bake): cadence follows real screen speed via setSpeed(dp/s);
+        // facing follows the sign of horizontal travel.
+        runJs("window.setSpeed && window.setSpeed(${speedDpPerSec.toDouble()});")
+        val len = hypot(dx.toDouble(), dy.toDouble())
+        if (len > 1e-4) {
+            val nx = dx / len
+            if (abs(nx) > 0.2) {
+                val face = if (nx > 0) 1 else -1
+                if (face != lastTravelDir) {
+                    lastTravelDir = face
+                    runJs("window.setFacing($face);")
+                }
+            }
+        }
+    }
+
+    private fun syncGaitStop() {
+        lastSentSpeedDp = 0f
+        runJs("window.setSpeed && window.setSpeed(0);")
     }
 
     // ---------------- Natural behavior engine ----------------
@@ -469,10 +657,6 @@ class KaiOverlayService : Service() {
 
     private fun playSound(type: String) {
         runJs("window.playKaiSound('$type');")
-    }
-
-    private fun setSpeed(dpPerSec: Double) {
-        runJs("window.setSpeed($dpPerSec);")
     }
 
     private fun interruptForTouch() {
@@ -574,21 +758,21 @@ class KaiOverlayService : Service() {
         }
     }
 
-    private fun startWander(now: Long, sniffMode: Boolean) {
+private fun startWander(now: Long, sniffMode: Boolean) {
         val minX = (6 * density).toInt()
         val maxX = wanderMaxX().coerceAtLeast(minX)
         val minY = (28 * density).toInt()
         val maxY = (screenH - params.height - (72 * density).toInt()).coerceAtLeast(minY)
-        val curX = params.x
-        val curY = params.y
+        val curX = params.x.toFloat()
+        val curY = params.y.toFloat()
 
         var tx = curX
         var ty = curY
         val minDist = 90 * density
-        val maxDist = 420 * density
+        val maxDist = 430 * density
         for (i in 0 until 12) {
-            val cx = minX + random.nextInt((maxX - minX).coerceAtLeast(0) + 1)
-            val cy = minY + random.nextInt((maxY - minY).coerceAtLeast(0) + 1)
+            val cx = (minX + random.nextInt((maxX - minX).coerceAtLeast(0) + 1)).toFloat()
+            val cy = (minY + random.nextInt((maxY - minY).coerceAtLeast(0) + 1)).toFloat()
             val d = hypot((cx - curX).toDouble(), (cy - curY).toDouble())
             if (d >= minDist.toDouble() || i == 11) {
                 tx = cx
@@ -607,8 +791,35 @@ class KaiOverlayService : Service() {
             playSound("sniff")
             return
         }
-        val speedDpPerSec = if (sniffMode) 36.0 else 90.0
-        val moveDuration = ((dist / (speedDpPerSec * density)) * 1000.0).toLong().coerceIn(900L, 7000L)
+
+        // Quadratic bezier with a sideways control point: Kai arcs around
+        // instead of cutting straight lines, and his walk-cycle speed is
+        // streamed to the WebGL layer so paws match ground speed.
+        val len = dist.toFloat().coerceAtLeast(1f)
+        val bend = (random.nextFloat() - 0.5f) * len * 0.45f
+        val pxn = -dy / len
+        val pyn = dx / len
+        val cxp = ((curX + tx) / 2f + pxn * bend).coerceIn(minX.toFloat(), maxX.toFloat())
+        val cyp = ((curY + ty) / 2f + pyn * bend).coerceIn(minY.toFloat(), maxY.toFloat())
+        fun bez(f: Float): Pair<Float, Float> {
+            val a = (1f - f) * (1f - f)
+            val b = 2f * (1f - f) * f
+            val c = f * f
+            return (a * curX + b * cxp + c * tx) to (a * curY + b * cyp + c * ty)
+        }
+        fun bezDeriv(f: Float): Pair<Float, Float> =
+            (2f * (1f - f) * (cxp - curX) + 2f * f * (tx - cxp)) to
+                (2f * (1f - f) * (cyp - curY) + 2f * f * (ty - cyp))
+
+        var pathLen = 0.0
+        var prevP = bez(0f)
+        for (i in 1..24) {
+            val p2 = bez(i / 24f)
+            pathLen += hypot((p2.first - prevP.first).toDouble(), (p2.second - prevP.second).toDouble())
+            prevP = p2
+        }
+        val speedDpPerSec = if (sniffMode) 36.0 else 92.0
+        val moveDuration = ((pathLen / (speedDpPerSec * density)) * 1000.0).toLong().coerceIn(900L, 8000L)
 
         val token = ++behaviorToken
         moveAnim?.cancel()
@@ -616,27 +827,40 @@ class KaiOverlayService : Service() {
         behavior = if (sniffMode) "sniff_walk" else "walk"
         currentActivity = if (sniffMode) "Sniffing around" else "Going for a stroll"
         runJs("window.setState('$behavior');")
-        setSpeed(speedDpPerSec)
-        if (abs(dx) > (18 * density)) {
-            runJs("window.setFacing(" + (if (dx > 0) 1 else -1) + ");")
-        }
-        pushStatus()
         if (sniffMode) playSound("sniff")
+        pushStatus()
 
+        var lastX = curX
+        var lastY = curY
+        var lastT = 0L
+        var smoothSpeed = 0f
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = moveDuration
             interpolator = LinearInterpolator()
             addUpdateListener { va ->
                 val f = va.animatedValue as Float
-                params.x = (curX + dx * f).toInt()
-                params.y = (curY + dy * f).toInt()
+                val (x2, y2) = bez(f)
+                val tNow = va.currentPlayTime
+                val dtSec = (tNow - lastT) / 1000f
+                if (dtSec > 0.005f) {
+                    val inst = hypot((x2 - lastX).toDouble(), (y2 - lastY).toDouble()).toFloat() / dtSec / density
+                    smoothSpeed = if (lastT == 0L) inst else smoothSpeed * 0.65f + inst * 0.35f
+                    lastX = x2
+                    lastY = y2
+                    lastT = tNow
+                }
+                params.x = x2.toInt()
+                params.y = y2.toInt()
                 safeUpdateLayout()
+                val (ddx, ddy) = bezDeriv(f)
+                syncGaitToJs(smoothSpeed, ddx, ddy)
             }
         }
         anim.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
                 if (token != behaviorToken) return
                 moveAnim = null
+                syncGaitStop()
                 onArrived(sniffMode)
             }
         })
@@ -678,16 +902,20 @@ class KaiOverlayService : Service() {
 
     private fun soundForMood(mood: String): String = when (mood) {
         "happy_greeting", "airplane_ears", "walk", "play_bow" -> "whine_happy"
-        "tippy_taps", "zoomies" -> "bark_excited"
-        "head_tilt" -> "huff_sass"
+        "tippy_taps", "zoomies", "bark" -> "bark_excited"
+        "head_tilt", "alert", "shake", "thinking" -> "huff_sass"
+        "sit" -> "pant_soft"
+        "nap", "stretch" -> "sigh"
+        "sniff_ground", "sniff_walk" -> "sniff"
         "idle" -> "pant_soft"
         else -> "bark_excited"
     }
 
-    private fun triggerScreenZoomies() {
+private fun triggerScreenZoomies() {
         val token = ++behaviorToken
         moveAnim?.cancel()
         moveAnim = null
+        syncGaitStop()
         listening = false
         thinking = false
         zoomies = true
@@ -695,23 +923,84 @@ class KaiOverlayService : Service() {
         currentActivity = "Zoomies!"
         pushStatus()
 
-        val startX = params.x
-        val maxX = wanderMaxX().coerceAtLeast((20 * density).toInt())
-        val leftX = (20 * density).toInt()
+        // A rounded-rectangle lap around the free area left of the sidebar:
+        // burst acceleration, fast middle, skidding stop back at the start.
+        val l = (14 * density).toFloat()
+        val r = wanderMaxX().coerceAtLeast((l + 10 * density).toInt()).toFloat()
+        val t = (30 * density).toFloat()
+        val b = (screenH - params.height - (80 * density).toInt()).coerceAtLeast((t + 10 * density).toInt()).toFloat()
+        val rad = min(90 * density, min((r - l) / 2f, (b - t) / 2f)).coerceAtLeast(6f)
 
-        runJs("window.setFacing(1); window.setState('zoomies'); window.setSpeed(170); window.playKaiSound('bark_excited');")
+        val pts = mutableListOf<Pair<Float, Float>>()
+        fun addLine(x1: Float, y1: Float, x2: Float, y2: Float) {
+            val segLen = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
+            val steps = maxOf(1, (segLen / (14 * density)).toInt())
+            for (i in 0 until steps) {
+                val f = i / steps.toFloat()
+                pts.add((x1 + (x2 - x1) * f) to (y1 + (y2 - y1) * f))
+            }
+        }
+        fun addArc(cx: Float, cy: Float, startDeg: Float) {
+            val steps = 8
+            for (i in 0 until steps) {
+                val a = Math.toRadians((startDeg + i * 90f / steps).toDouble())
+                pts.add((cx + rad * cos(a.toFloat())) to (cy + rad * sin(a.toFloat())))
+            }
+        }
+        addLine(l + rad, t, r - rad, t); addArc(r - rad, t + rad, -90f)
+        addLine(r, t + rad, r, b - rad); addArc(r - rad, b - rad, 0f)
+        addLine(r - rad, b, l + rad, b); addArc(l + rad, b - rad, 90f)
+        addLine(l, b - rad, l, t + rad); addArc(l + rad, t + rad, 180f)
+        if (pts.size < 4) return
 
-        val anim = ValueAnimator.ofInt(startX, maxX, leftX, startX).apply {
-            duration = 3600
-            interpolator = AccelerateDecelerateInterpolator()
-            var prev = startX
+        val cum = FloatArray(pts.size + 1)
+        for (i in pts.indices) {
+            val a = pts[i]
+            val bb = pts[(i + 1) % pts.size]
+            cum[i + 1] = cum[i] + hypot((bb.first - a.first).toDouble(), (bb.second - a.second).toDouble()).toFloat()
+        }
+        val totalLen = cum[cum.size - 1]
+        fun pointAt(dIn: Float): Pair<Float, Float> {
+            var d = dIn % totalLen
+            if (d < 0) d += totalLen
+            var idx = 0
+            while (idx < pts.size - 1 && cum[idx + 1] < d) idx++
+            val a = pts[idx]
+            val bb = pts[(idx + 1) % pts.size]
+            val seg = (cum[idx + 1] - cum[idx]).coerceAtLeast(0.001f)
+            val f = ((d - cum[idx]) / seg).coerceIn(0f, 1f)
+            return (a.first + (bb.first - a.first) * f) to (a.second + (bb.second - a.second) * f)
+        }
+        // Start the lap at the loop point nearest Kai's current position.
+        var startDist = 0f
+        var bestD = Double.MAX_VALUE
+        for (i in pts.indices) {
+            val dd = hypot((pts[i].first - params.x).toDouble(), (pts[i].second - params.y).toDouble())
+            if (dd < bestD) {
+                bestD = dd
+                startDist = cum[i]
+            }
+        }
+
+        val avgSpeedDp = 255.0
+        val durationMs = ((totalLen / (avgSpeedDp * density)) * 1000.0).toLong().coerceIn(2800L, 5200L)
+        runJs("window.setState('zoomies'); window.setSpeed(170); window.playKaiSound('bark_excited');")
+
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = LinearInterpolator()
             addUpdateListener { va ->
-                val cur = va.animatedValue as Int
-                if (cur > prev + 4) runJs("window.setFacing(1);")
-                else if (cur < prev - 4) runJs("window.setFacing(-1);")
-                prev = cur
-                params.x = cur
+                val u = va.animatedValue as Float
+                val eased = u * u * (3f - 2f * u) // smoothstep burst + skid
+                val dNow = startDist + eased * totalLen
+                val (x2, y2) = pointAt(dNow)
+                val (x3, y3) = pointAt(dNow + 3f)
+                params.x = x2.toInt()
+                params.y = y2.toInt()
                 safeUpdateLayout()
+                val deasedDu = 6f * u * (1f - u)
+                val speedDp = (totalLen / density) * deasedDu / (durationMs / 1000f)
+                syncGaitToJs(speedDp, x3 - x2, y3 - y2)
             }
         }
         zoomiesAnim = anim
@@ -720,6 +1009,7 @@ class KaiOverlayService : Service() {
                 if (zoomiesAnim === animation) zoomiesAnim = null
                 if (zoomies && token == behaviorToken) {
                     zoomies = false
+                    syncGaitStop()
                     val now = System.currentTimeMillis()
                     lastTouchAt = now
                     setBehavior("idle", "Idle")
@@ -797,36 +1087,53 @@ class KaiOverlayService : Service() {
     }
 
     private fun handleQuery(text: String) {
-        val key = getSharedPreferences("kai_prefs", MODE_PRIVATE).getString("gemini_key", "") ?: ""
-        val tools = DeviceTools(this)
-        if (key.isBlank()) {
-            val local = tools.runLocalCommand(text)
-            respond(
-                local ?: DeviceTools.KaiReply(
-                    "head_tilt",
-                    "I can do basic commands offline. Add a free Gemini key in the Kai app for smart replies."
-                )
-            )
-            return
-        }
         thinking = true
         behavior = "thinking"
         currentActivity = "Thinking..."
         pushStatus()
         showBubble("...")
-        Thread {
-            var reply = try {
-                tools.askGemini(key, text)
-            } catch (e: Exception) {
-                DeviceTools.KaiReply("head_tilt", "Something went wrong. Check your Gemini key in the Kai app.")
-            }
-            // If Gemini is unreachable/offline, still handle basic commands locally.
-            if (reply.text.startsWith("I couldn't reach") || reply.text.startsWith("Could not reach") || reply.text.startsWith("Something went wrong")) {
-                val local = tools.runLocalCommand(text)
-                if (local != null) reply = local
-            }
-            mainHandler.post { respond(reply) }
-        }.start()
+        // Tools (gestures, screenshot, confirmation prompt) must never run
+        // on the main thread, so all command work happens in the background.
+        Thread { mainHandler.post { respond(computeReply(text)) } }.start()
+    }
+
+    /** Sidebar device-control buttons reuse the exact voice pipeline. */
+    private fun voiceTextCommand(phrase: String) {
+        thinking = true
+        behavior = "thinking"
+        currentActivity = "Working..."
+        pushStatus()
+        showBubble("...")
+        Thread { mainHandler.post { respond(computeReply(phrase)) } }.start()
+    }
+
+    /** Background thread: offline commands when no key, else the Gemini agent loop. */
+    private fun computeReply(text: String): DeviceTools.KaiReply {
+        val key = getSharedPreferences("kai_prefs", MODE_PRIVATE).getString("gemini_key", "") ?: ""
+        val tools = DeviceTools(this)
+        if (key.isBlank()) {
+            return tools.runLocalCommand(text)
+                ?: DeviceTools.KaiReply(
+                    "head_tilt",
+                    "I can do basic commands offline. Add a free Gemini key in the Kai app for smart replies — or say \"tap ...\", \"scroll down\", \"type ...\"."
+                )
+        }
+        var reply = try {
+            tools.askGemini(key, text)
+        } catch (e: Exception) {
+            DeviceTools.KaiReply("head_tilt", "Something went wrong. Check your Gemini key in the Kai app.")
+        }
+        // If Gemini is unreachable/offline, still handle basic commands locally.
+        // (A "Done! (lost connection mid-task)" reply is NOT in this list, so
+        // completed multi-step actions are never accidentally re-run.)
+        val unreachable = reply.text.startsWith("I couldn't reach") ||
+            reply.text.startsWith("Could not reach") ||
+            reply.text.startsWith("Something went wrong")
+        if (unreachable) {
+            val offline = tools.runLocalCommand(text)
+            if (offline != null) reply = offline
+        }
+        return reply
     }
 
     private fun respond(reply: DeviceTools.KaiReply) {
@@ -834,12 +1141,18 @@ class KaiOverlayService : Service() {
         val now = System.currentTimeMillis()
         lastTouchAt = now
         nextIdleDecisionAt = now + 8000
-        if (reply.mood == "zoomies") {
+        val allowedMoods = setOf(
+            "happy_greeting", "tippy_taps", "zoomies", "bark", "walk", "sit", "nap",
+            "stretch", "shake", "sniff_ground", "sniff_walk", "head_tilt", "play_bow",
+            "airplane_ears", "alert", "idle"
+        )
+        val mood = if (reply.mood in allowedMoods) reply.mood else "idle"
+        if (mood == "zoomies") {
             triggerScreenZoomies()
         } else {
             behavior = "idle"
             currentActivity = "Idle"
-            runJs("window.setState('${reply.mood}'); window.setSpeed(0); window.playKaiSound('${soundForMood(reply.mood)}');")
+            runJs("window.setState('$mood'); window.setSpeed(0); window.playKaiSound('${soundForMood(mood)}');")
             pushStatus()
         }
         showBubble(reply.text)
@@ -868,6 +1181,13 @@ class KaiOverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        if (instance === this) instance = null
+        KaiAccessibilityService.confirmHandler = null
+        confirmTimeout?.let { mainHandler.removeCallbacks(it) }
+        confirmTimeout = null
+        dismissConfirm()
+        confirmLatch?.countDown()
+        confirmLatch = null
         mainHandler.removeCallbacksAndMessages(null)
         moveAnim?.cancel()
         zoomiesAnim?.cancel()

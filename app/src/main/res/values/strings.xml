@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Kai</string>
+    <string name="accessibility_description">Kai Device Control: lets the floating Shiba Kai see what is on your screen and tap, swipe, scroll and type for you when you ask him to. Screen text stays on your phone except for requests you make with a Gemini key. Kai always asks before tapping destructive buttons like Delete, Pay or Uninstall, and cannot read password fields or secure banking screens (Android hides those).</string>
 </resources>

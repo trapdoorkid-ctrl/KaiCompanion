@@ -28,6 +28,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accessBtn: Button
     private lateinit var stopBtn: Button
     private var primaryAction: (() -> Unit)? = null
+    private var accessibilitySkipped = false
     private var overlaySettingsLaunched = false
     private var waitingForAppSettings = false
 
@@ -74,6 +75,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Returning from Accessibility settings with Full Control just
+        // switched on: wake Kai automatically.
+        if (!KaiOverlayService.isRunning && hasMicPermission() && Settings.canDrawOverlays(this) &&
+            KaiAccessibilityService.instance != null
+        ) {
+            continueSetup(false)
+            return
+        }
         if (waitingForAppSettings) {
             waitingForAppSettings = false
             if (hasMicPermission() && !KaiOverlayService.isRunning) {
@@ -140,7 +149,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { primaryAction?.invoke() }
         }
         accessBtn = Button(this).apply {
-            text = "Optional: Enable Screen Control"
+            text = "Enable Full Device Control (optional)"
         }
         stopBtn = Button(this).apply {
             text = "Send Kai to Sleep"
@@ -183,7 +192,7 @@ class MainActivity : AppCompatActivity() {
 
         if (!hasMicPermission()) {
             if (auto) {
-                statusText.text = "Step 1 of 2: allow Microphone so Kai can hear you."
+                statusText.text = "Step 1 of 3: allow Microphone so Kai can hear you."
                 micLauncher.launch(Manifest.permission.RECORD_AUDIO)
             } else {
                 showNeeds(
@@ -197,7 +206,7 @@ class MainActivity : AppCompatActivity() {
         if (!Settings.canDrawOverlays(this)) {
             if (auto && !overlaySettingsLaunched) {
                 overlaySettingsLaunched = true
-                statusText.text = "Step 2 of 2: turn on \"Allow display over other apps\" for Kai, then press Back."
+                statusText.text = "Step 2 of 3: turn on \"Allow display over other apps\" for Kai, then press Back."
                 openOverlaySettings()
             } else {
                 showNeeds(
@@ -208,6 +217,20 @@ class MainActivity : AppCompatActivity() {
                     openOverlaySettings()
                 }
             }
+            return
+        }
+
+        if (KaiAccessibilityService.instance == null && !accessibilitySkipped) {
+            statusText.text = "Step 3 (recommended): switch on Kai in Accessibility settings so he can tap, swipe, scroll and type for you (\"Enable Full Device Control\" below), then press Back. " +
+                "Or wake him without it — basic voice commands still work."
+            primaryBtn.text = "Wake Kai without Full Control"
+            primaryBtn.visibility = View.VISIBLE
+            primaryAction = {
+                accessibilitySkipped = true
+                continueSetup(false)
+            }
+            accessBtn.visibility = View.VISIBLE
+            stopBtn.visibility = View.GONE
             return
         }
 
@@ -245,7 +268,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderRunning() {
-        statusText.text = "Kai is awake and floating.\nTap Kai to talk, double-tap for zoomies, or drag him anywhere."
+        val controlOn = KaiAccessibilityService.instance != null
+        statusText.text = "Kai is awake and floating.\n" + if (controlOn) {
+            "Full Device Control is ON — ask Kai to tap, type, scroll or open things."
+        } else {
+            "Full Device Control is OFF — tap below so Kai can tap, type and scroll for you."
+        }
+        accessBtn.text = if (controlOn) "Full Device Control: ON" else "Enable Full Device Control"
         primaryBtn.text = "Save Key"
         primaryBtn.visibility = View.VISIBLE
         primaryAction = {
