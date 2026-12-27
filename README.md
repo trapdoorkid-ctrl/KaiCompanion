@@ -27,9 +27,9 @@ Android does not allow apps to grant Microphone or overlay permission silently, 
 ### Natural Shiba behaviors
 
 - **Tap Kai** -> speak a command.
-- **Double-tap Kai** -> zoomies across the screen using the baked Walking animation at 1.75x.
+- **Double-tap Kai** -> zoomies: trots across the screen fast, with the gait speeding up to match his travel speed.
 - **Drag Kai** -> move him anywhere.
-- **Leave him alone** -> he acts like a real Shiba: after a few seconds of no touch he wanders to a random spot, sniffs the ground, sits and watches, stretches, shakes off, perks his ears at noises, and curls up on the ground for a nap (with breathing, ear flicks and a big wake-up stretch). Touching him interrupts whatever he is doing and wakes him up.
+- **Leave him alone** -> he acts like a real Shiba with full-body animation: he stands and breathes, wags and looks around, trots off on a wander (the walk cycle speeds up or slows down with his travel speed), sniff-walks, sniffs the ground, play-bows, sits, lies down, curls up tight for a nap (breathing, ear flicks, tail wag), and wakes with a big stretch. Sitting down, standing up, lying down and getting up are animated transitions, not cut frames. Touching him interrupts whatever he is doing and wakes him up.
 
 ### Basic voice commands (work offline, no API key)
 
@@ -54,7 +54,7 @@ Open the **Kai** app and tap **Optional: Enable Screen Control**, then turn on K
 
 ## What's inside
 
-- Real-time 3D Kai (`Kai_V2_Rigged Walking.glb`, 30-bone rig, baked Walking animation).
+- Real-time 3D Kai (`app/src/main/assets/kai.glb`, 8.9 MB, 32-bone rig, original mesh/textures, 22 baked animation clips: `Idle, Sit, LieCurl, Alert, Walk, Trot, SniffWalk, SniffGround, PlayBow, HappyGreeting, TippyTaps, Lie, SitDown, StandUp, LieDown, GetUp, WakeStretch, StretchStand, ShakeOff, HeadTilt, Bark, GivePaw`), driven by the animation graph in `app/src/main/assets/kai.html`.
 - Native Android overlay with transparent WebGL (`KaiOverlayService`).
 - Voice input through Android SpeechRecognizer; no text-to-speech.
 - Gemini 2.5 Flash tool calling for advanced replies.
