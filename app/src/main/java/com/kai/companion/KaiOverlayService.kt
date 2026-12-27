@@ -240,7 +240,7 @@ class KaiOverlayService : Service() {
                         params.x = params.x.coerceIn(0, (screenW - params.width).coerceAtLeast(0))
                         params.y = params.y.coerceIn(0, (screenH - params.height).coerceAtLeast(0))
                         safeUpdateLayout()
-                        runJs("window.setFacing(0); window.setState('idle');")
+                        runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
                     }
                     true
                 }
@@ -366,7 +366,7 @@ class KaiOverlayService : Service() {
         if (behavior == "walk" || behavior == "sniff_walk") {
             behavior = "idle"
             currentActivity = "Idle"
-            runJs("window.setFacing(0); window.setState('idle');")
+            runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
             pushStatus()
         }
         val sx = params.x
@@ -447,7 +447,7 @@ class KaiOverlayService : Service() {
         lastTouchAt = now
         behavior = "petting"
         currentActivity = "Getting pets"
-        runJs("window.setFacing(0); window.setState('happy_greeting'); window.playKaiSound('whine_happy');")
+        runJs("window.setFacing(0); window.setState('happy_greeting'); window.playKaiSound('whine_happy'); window.setSpeed(0);")
         showBubble("*happy tail wags*")
         behaviorUntil = now + 3200
         pushStatus()
@@ -463,12 +463,16 @@ class KaiOverlayService : Service() {
     private fun setBehavior(state: String, activity: String) {
         behavior = state
         currentActivity = activity
-        runJs("window.setState('$state');")
+        runJs("window.setState('$state'); window.setSpeed(0);")
         pushStatus()
     }
 
     private fun playSound(type: String) {
         runJs("window.playKaiSound('$type');")
+    }
+
+    private fun setSpeed(dpPerSec: Double) {
+        runJs("window.setSpeed($dpPerSec);")
     }
 
     private fun interruptForTouch() {
@@ -481,7 +485,7 @@ class KaiOverlayService : Service() {
             moveAnim = null
             behavior = "idle"
             currentActivity = "Idle"
-            runJs("window.setFacing(0); window.setState('idle');")
+            runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
             pushStatus()
         }
     }
@@ -520,8 +524,8 @@ class KaiOverlayService : Service() {
         val now = System.currentTimeMillis()
         behavior = "idle"
         currentActivity = "Idle"
-        if (faceFront) runJs("window.setFacing(0); window.setState('idle');")
-        else runJs("window.setState('idle');")
+        if (faceFront) runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
+        else runJs("window.setState('idle'); window.setSpeed(0);")
         nextIdleDecisionAt = now + delayMs
         pushStatus()
     }
@@ -612,6 +616,7 @@ class KaiOverlayService : Service() {
         behavior = if (sniffMode) "sniff_walk" else "walk"
         currentActivity = if (sniffMode) "Sniffing around" else "Going for a stroll"
         runJs("window.setState('$behavior');")
+        setSpeed(speedDpPerSec)
         if (abs(dx) > (18 * density)) {
             runJs("window.setFacing(" + (if (dx > 0) 1 else -1) + ");")
         }
@@ -694,7 +699,7 @@ class KaiOverlayService : Service() {
         val maxX = wanderMaxX().coerceAtLeast((20 * density).toInt())
         val leftX = (20 * density).toInt()
 
-        runJs("window.setFacing(1); window.setState('zoomies'); window.playKaiSound('bark_excited');")
+        runJs("window.setFacing(1); window.setState('zoomies'); window.setSpeed(170); window.playKaiSound('bark_excited');")
 
         val anim = ValueAnimator.ofInt(startX, maxX, leftX, startX).apply {
             duration = 3600
@@ -758,7 +763,7 @@ class KaiOverlayService : Service() {
                             nextIdleDecisionAt = lastTouchAt + 7000
                             behavior = "idle"
                             currentActivity = "Idle"
-                            runJs("window.setState('idle');")
+                            runJs("window.setState('idle'); window.setSpeed(0);")
                             pushStatus()
                         }
                     }
@@ -770,7 +775,7 @@ class KaiOverlayService : Service() {
                         nextIdleDecisionAt = now + 7000
                         behavior = "idle"
                         currentActivity = "Idle"
-                        runJs("window.setState('happy_greeting');")
+                        runJs("window.setState('happy_greeting'); window.setSpeed(0);")
                         pushStatus()
                         showBubble("Tap me anytime to talk!")
                     }
@@ -834,11 +839,11 @@ class KaiOverlayService : Service() {
         } else {
             behavior = "idle"
             currentActivity = "Idle"
-            runJs("window.setState('${reply.mood}'); window.playKaiSound('${soundForMood(reply.mood)}');")
+            runJs("window.setState('${reply.mood}'); window.setSpeed(0); window.playKaiSound('${soundForMood(reply.mood)}');")
             pushStatus()
         }
         showBubble(reply.text)
-        mainHandler.postDelayed({ if (behavior == "idle" && !thinking && !listening) runJs("window.setState('idle');") }, 5000)
+        mainHandler.postDelayed({ if (behavior == "idle" && !thinking && !listening) runJs("window.setState('idle'); window.setSpeed(0);") }, 5000)
     }
 
     private fun showBubble(msg: String) {

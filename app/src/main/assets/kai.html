@@ -20,6 +20,27 @@
     import * as THREE from 'three';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
+    /*
+      Kai animation graph v2 -- drop-in replacement for shipped kai.html.
+      Works with the shipped GLB today (only "Walking": locomotion states run,
+      everything else rests -- interim) and with the re-rigged GLB (full clips).
+
+      CLIP CONTRACT (Blender bake, names normalized before lookup):
+        Loops:    Idle, Alert, Walk, Trot, SniffWalk, SniffGround, PlayBow,
+                  HappyGreeting, TippyTaps, Sit, LieCurl
+        Once:     SitDown, StandUp, LieDown, GetUp, WakeStretch, StretchStand,
+                  ShakeOff, HeadTilt, Bark, GivePaw
+        All locomotion clips IN-PLACE (Kotlin owns screen XZ / facing).
+        Duration budgets are dictated by KaiOverlayService.kt behavior timers:
+          ShakeOff <= 1.4 s, StretchStand 2.0-2.8 s, transitions <= 1.6 s.
+        Lie alias order LieCurl > Lie > Sleep > Rest (viewer Lie = fallback only).
+
+      APIs: window.setState (unchanged), window.setFacing (unchanged),
+            window.setSpeed(dpPerSec) NEW, window.setGaze(x,y) NEW optional,
+            window.flickEar('L'|'R') NEW optional, window.kaiDebug() diagnostics.
+      Procedural residue: gaze + ear flicks ONLY (post-mixer, spring-decayed).
+    */
+
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.05, 50);
     camera.position.set(0.75, 0.85, 2.25);
@@ -37,38 +58,22 @@
     dir.position.set(2, 4, 3);
     scene.add(dir);
 
-    let kaiRoot, mixer, walkAction;
-    const b = {};
-    const rest = new Map();
-    const currentPose = new Map();
-    let bones = {};
-    let state = new URLSearchParams(location.search).get('state') || 'idle';
-    let targetYaw = 0.25;
-    let lowerNow = 0;
-
-    // Kai V2 is authored about 45° diagonally in glTF model space (Y-up).
-    // These anatomical axes let the procedural animation work on the real 30-bone rig.
+    // glTF model space (Y-up). Dog is authored ~45 deg diagonal in the GLB.
     const AXIS_UP = new THREE.Vector3(0, 1, 0);
-    const AXIS_FWD = new THREE.Vector3(0.67, 0, 0.74).normalize();
-    const AXIS_SIDE = new THREE.Vector3().crossVectors(AXIS_UP, AXIS_FWD).normalize(); // Kai's left
-    const _q = new THREE.Quaternion();
-    const _qa = new THREE.Quaternion();
+    const AXIS_FWD = new THREE.Vector3(0.67, 0, 0.74).normalize(); // nose direction
+    const AXIS_SIDE = new THREE.Vector3().crossVectors(AXIS_UP, AXIS_FWD).normalize(); // Kai's left; +pitch = nose down
 
-    // Every audio file dropped into assets/sounds/ is auto-detected (any name, any format).
-    // Mood types pick the best filename match first, then fall back to any sound in the folder.
+    // ---- audio (unchanged behaviour) ----
     const soundPriority = {
       bark_excited: ['bark_excited', 'excited', 'awoo', 'bark', 'woof'],
       whine_happy: ['whine_happy', 'happy', 'whine', 'whimper', 'awoo', 'bark'],
       huff_sass: ['huff_sass', 'sass', 'huff', 'grunt', 'sigh', 'sniff'],
       pant_soft: ['pant_soft', 'soft', 'pant', 'breath', 'sigh', 'huff'],
-      sniff: ['sniff'],
-      sigh: ['sigh'],
-      paw: ['paw'],
-      wag: ['wag']
+      sniff: ['sniff'], sigh: ['sigh'], paw: ['paw'], wag: ['wag']
     };
     let allSounds = [];
     try {
-      const detected = JSON.parse(window.KaiAndroid.getSoundFiles());
+      const detected = JSON.parse(window.KaiAndroid?.getSoundFiles?.() ?? '[]');
       if (Array.isArray(detected)) allSounds = detected.filter(f => typeof f === 'string');
     } catch (_) {}
     if (!allSounds.length) allSounds = ['bark1.wav', 'bark2.wav', 'whine1.wav', 'huff.wav', 'sigh.wav', 'sniff.wav'];
@@ -87,377 +92,382 @@
       a.play().catch(() => {});
     };
 
+    // ---- facing (unchanged) ----
+    let targetYaw = 0.25;
     window.setFacing = (dirSign) => {
       if (dirSign > 0) targetYaw = Math.PI / 2;
       else if (dirSign < 0) targetYaw = -Math.PI / 2;
       else targetYaw = 0.25;
     };
 
-    const isMovingState = (s) => s === 'walk' || s === 'zoomies' || s === 'sniff_walk';
+    // ================= animation graph =================
+    const FAMILY = {
+      idle: 'stand', alert: 'stand', walk: 'stand', trot: 'stand', zoomies: 'stand',
+      sniff_walk: 'stand', sniff_ground: 'stand', play_bow: 'stand',
+      happy_greeting: 'stand', tippy_taps: 'stand', sit: 'sit', lie: 'lie'
+    };
+    const ONESHOT = new Set(['head_tilt', 'shake', 'bark', 'give_paw']);
+    const LOCOMOTION = new Set(['walk', 'trot', 'zoomies', 'sniff_walk']);
+    const STATE_ALIAS = {
+      nap: 'lie', sleep: 'lie', lie_curl: 'lie', lying: 'lie',
+      stand: 'idle', standing: 'idle', run: 'zoomies', gallop: 'zoomies',
+      sniff: 'sniff_ground', bow: 'play_bow',
+      airplane_ears: 'happy_greeting', greet: 'happy_greeting', greeting: 'happy_greeting'
+    };
+    const STATE_CLIPS = {
+      idle: ['Idle'],
+      alert: ['Alert', 'IdleAlert'],
+      walk: ['Walk', 'Walking'],
+      trot: ['Trot'],
+      zoomies: ['Run', 'Running', 'Gallop', 'Zoomies', 'Trot', 'Walk', 'Walking'],
+      sniff_walk: ['SniffWalk', 'Walk', 'Walking'],
+      sniff_ground: ['SniffGround', 'Sniff'],
+      play_bow: ['PlayBow'],
+      happy_greeting: ['HappyGreeting', 'Happy_Greeting', 'Greet'],
+      tippy_taps: ['TippyTaps'],
+      head_tilt: ['HeadTilt'],
+      shake: ['ShakeOff', 'Shake'],
+      bark: ['Bark'],
+      give_paw: ['GivePaw'],
+      sit: ['Sit'],
+      lie: ['LieCurl', 'Lie_Curl', 'Lie', 'Sleep', 'Rest']
+    };
+    const TRANSITION_CLIPS = {
+      sit_down: ['SitDown'], stand_up: ['StandUp'], lie_down: ['LieDown'],
+      get_up: ['GetUp'], wake_stretch: ['WakeStretch'], stretch: ['StretchStand', 'Stretch']
+    };
+    const NOMINAL_BY_STATE = { walk: 90, sniff_walk: 36, trot: 170, zoomies: 170 }; // dp/sec, matches Kotlin move speeds
 
-    // How far the whole body sinks toward the ground for low poses.
-    const lowerTargets = { nap: -0.38, sit: -0.22, stretch: -0.12, sniff_ground: -0.07 };
+    const normSnake = (s) => String(s || 'idle').toLowerCase().trim().replace(/[\s-]+/g, '_');
+    function canonState(s) {
+      const raw = normSnake(s);
+      if (STATE_ALIAS[raw]) return STATE_ALIAS[raw];
+      if (FAMILY[raw] || ONESHOT.has(raw) || raw === 'stretch') return raw;
+      return 'idle'; // free-form Gemini moods land here safely
+    }
+    const normClip = (n) => n.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    function startWalkAction(mode) {
-      if (!walkAction) return;
-      walkAction.timeScale = mode === 'zoomies' ? 1.75 : mode === 'sniff' ? 0.48 : 1.0;
-      walkAction.reset().fadeIn(mode === 'zoomies' ? 0.18 : 0.25).play();
+    let kaiRoot = null, mixer = null;
+    let clipByNorm = new Map();
+    let bones = {};
+    const restPose = new Map(); // bone -> {p,q,s}
+    let ready = false, queuedState = null;
+    let curState = 'idle', curFamily = 'stand', curAction = null, curClipName = null, curNominal = 90;
+    let transition = null;      // {action, onDone, destState, destFamily}
+    let oneShotAction = null, oneShotState = null, pendingOneShot = null;
+    let speedDp = 0, requestedNap = false, deepNapRate = 1;
+    const fading = [];          // {action, stopAtMs}
+
+    function resolveClip(names) {
+      for (const n of names) {
+        const c = clipByNorm.get(normClip(n));
+        if (c) return c;
+      }
+      return null;
+    }
+    function nominalForClip(clip) {
+      const n = normClip(clip.name);
+      if (n.includes('sniffwalk')) return NOMINAL_BY_STATE.sniff_walk;
+      if (n.includes('trot') || n.includes('run') || n.includes('gallop') || n.includes('zoomies')) return NOMINAL_BY_STATE.trot;
+      return NOMINAL_BY_STATE.walk;
+    }
+    function desiredRate() {
+      if (curState === 'lie') return deepNapRate;
+      if (LOCOMOTION.has(curState)) {
+        const base = speedDp > 0 ? speedDp : (NOMINAL_BY_STATE[curState] || 90);
+        return Math.min(2.4, Math.max(0.3, base / curNominal));
+      }
+      return 1;
+    }
+    function scheduleStop(action, fadeSec) {
+      fading.push({ action, stopAtMs: performance.now() + fadeSec * 1000 + 200 });
+    }
+    function fadeOutCurrent(fadeSec) {
+      if (curAction) {
+        curAction.fadeOut(fadeSec);
+        scheduleStop(curAction, fadeSec);
+        curAction = null;
+      }
+    }
+    function resetRestPose() {
+      for (const [bone, r] of restPose) {
+        bone.position.copy(r.p); bone.quaternion.copy(r.q); bone.scale.copy(r.s);
+      }
+    }
+    function fadeBetween(a, b) {
+      if (LOCOMOTION.has(a) && LOCOMOTION.has(b)) return 0.18;
+      if (LOCOMOTION.has(a) || LOCOMOTION.has(b)) return 0.24;
+      return 0.32;
     }
 
-    function resetProceduralPose() {
-      currentPose.clear();
-      for (const bone of Object.values(bones)) {
-        if (bone && rest.has(bone)) bone.quaternion.copy(rest.get(bone));
+    function playLoop(state, fade = 0.32) {
+      const prevState = curState;
+      curState = state; curFamily = FAMILY[state] || 'stand';
+      let clip = resolveClip(STATE_CLIPS[state] || []);
+      let holdOnce = null;
+      if (!clip && state === 'lie') holdOnce = resolveClip(TRANSITION_CLIPS.lie_down);
+      if (!clip && state === 'sit') holdOnce = resolveClip(TRANSITION_CLIPS.sit_down);
+      if (!clip && holdOnce) clip = holdOnce;
+      if (!clip) { // rest-pose fallback (e.g. only Walking baked so far)
+        fadeOutCurrent(fade);
+        curClipName = null;
+        scheduleRestReset(fade);
+        maybePendingOneShot();
+        return false;
+      }
+      const act = mixer.clipAction(clip);
+      curNominal = nominalForClip(clip);
+      curClipName = clip.name;
+      if (holdOnce && clip === holdOnce) { act.setLoop(THREE.LoopOnce, 1); act.clampWhenFinished = true; }
+      else { act.setLoop(THREE.LoopRepeat, Infinity); act.clampWhenFinished = false; }
+      restResetAt = 0;
+      if (act !== curAction) {
+        const prev = curAction;
+        act.reset().fadeIn(fade).play();
+        if (prev && prev !== act) { prev.fadeOut(fade); scheduleStop(prev, fade); }
+        curAction = act;
+      } else {
+        // Same action already current (e.g. clamped LieDown hold): do NOT reset.
+        act.enabled = true; act.weight = 1;
+      }
+      maybePendingOneShot();
+      return true;
+    }
+    let restResetAt = 0;
+    function scheduleRestReset(fadeSec) { restResetAt = performance.now() + fadeSec * 1000 + 200; }
+
+    function playOnce(names, { fadeIn = 0.15, fadeOut = 0.2, destState = curState, destFamily = curFamily, onDone = null } = {}) {
+      const clip = resolveClip(names);
+      if (!clip) return false;
+      const act = mixer.clipAction(clip);
+      act.setLoop(THREE.LoopOnce, 1);
+      act.clampWhenFinished = true;
+      const prev = curAction;
+      act.reset().fadeIn(fadeIn).play();
+      if (prev && prev !== act) { prev.fadeOut(fadeOut); scheduleStop(prev, fadeOut); }
+      curAction = act; curClipName = clip.name; curNominal = nominalForClip(clip);
+      transition = { action: act, destState, destFamily, onDone };
+      return true;
+    }
+    function cancelTransition() {
+      if (!transition) return;
+      const tr = transition; transition = null;
+      tr.action.fadeOut(0.12); scheduleStop(tr.action, 0.12);
+      curFamily = tr.destFamily; curState = tr.destState;
+      if (curAction === tr.action) curAction = null;
+      oneShotAction = null; oneShotState = null;
+    }
+    function maybePendingOneShot() {
+      if (pendingOneShot && FAMILY[curState]) {
+        const s = pendingOneShot; pendingOneShot = null;
+        triggerOneShot(s);
+      }
+    }
+    function triggerOneShot(state) {
+      if (curFamily !== 'stand') { pendingOneShot = state; goTo('idle'); return; }
+      if (oneShotState === state && oneShotAction) { oneShotAction.reset().play(); return; } // keep transition: finished still returns to loop
+      const ret = curState;
+      const ok = playOnce(STATE_CLIPS[state] || [], {
+        fadeIn: 0.12, fadeOut: 0.2, destState: ret, destFamily: 'stand',
+        onDone: () => { oneShotAction = null; oneShotState = null; playLoop(ret, 0.18); }
+      });
+      if (ok) { oneShotState = state; oneShotAction = curAction; }
+    }
+    function doStretchStand() {
+      if (!playOnce(TRANSITION_CLIPS.stretch, {
+        destState: 'idle', destFamily: 'stand', onDone: () => playLoop('idle', 0.2)
+      })) playLoop('idle', 0.25);
+    }
+    function doStretch() {
+      if (curFamily === 'lie') {
+        if (playOnce(TRANSITION_CLIPS.wake_stretch, { destState: 'idle', destFamily: 'stand', onDone: () => playLoop('idle', 0.2) })) return;
+        if (playOnce(TRANSITION_CLIPS.get_up, { destState: 'idle', destFamily: 'stand', onDone: () => playLoop('idle', 0.2) })) return;
+        playLoop('idle', 0.25);
+      } else if (curFamily === 'sit') {
+        if (playOnce(TRANSITION_CLIPS.stand_up, { destState: 'idle', destFamily: 'stand', onDone: () => doStretchStand() })) return;
+        curFamily = 'stand'; doStretchStand();
+      } else doStretchStand();
+    }
+    function enterSit() {
+      if (!resolveClip(STATE_CLIPS.sit) && resolveClip(TRANSITION_CLIPS.sit_down)) { playLoop('sit', 0.15); return; } // hold clamped end pose
+      if (!playOnce(TRANSITION_CLIPS.sit_down, { destState: 'sit', destFamily: 'sit', onDone: () => playLoop('sit', 0.18) }))
+        playLoop('sit', 0.3);
+    }
+    function enterLie() {
+      if (!resolveClip(STATE_CLIPS.lie) && resolveClip(TRANSITION_CLIPS.lie_down)) { playLoop('lie', 0.15); return; } // hold clamped end pose
+      if (!playOnce(TRANSITION_CLIPS.lie_down, { destState: 'lie', destFamily: 'lie', onDone: () => playLoop('lie', 0.18) }))
+        playLoop('lie', 0.3);
+    }
+
+    function goTo(rawState) {
+      const target = canonState(rawState);
+      if (!ready) { queuedState = target; return; }
+      // Kotlin re-sends the current state often (touch/reset paths): never restart the loop.
+      if (transition && transition.destState === target && !ONESHOT.has(target) && target !== 'stretch') return;
+      if (!transition && target === curState && !ONESHOT.has(target) && target !== 'stretch') return;
+      if (transition) cancelTransition();
+      if (ONESHOT.has(target)) { triggerOneShot(target); return; }
+      if (target === 'stretch') { doStretch(); return; }
+      const fam = FAMILY[target];
+      if (fam === curFamily && curAction) { playLoop(target, fadeBetween(curState, target)); return; }
+      if (fam === curFamily && !curAction) { playLoop(target, 0.2); return; }
+      if (fam === 'sit') {
+        if (curFamily === 'stand') enterSit();
+        else if (playOnce(TRANSITION_CLIPS.get_up, { destState: 'idle', destFamily: 'stand', onDone: () => enterSit() })) { /* chained */ }
+        else { curFamily = 'stand'; enterSit(); }
+      } else if (fam === 'lie') {
+        if (curFamily === 'stand') enterLie();
+        else if (playOnce(TRANSITION_CLIPS.stand_up, { destState: 'idle', destFamily: 'stand', onDone: () => enterLie() })) { /* chained */ }
+        else { curFamily = 'stand'; enterLie(); }
+      } else { // stand
+        if (curFamily === 'sit') {
+          if (!playOnce(TRANSITION_CLIPS.stand_up, { destState: target, destFamily: 'stand', onDone: () => playLoop(target, 0.2) }))
+            playLoop(target, 0.28);
+        } else if (curFamily === 'lie') {
+          if (!playOnce(TRANSITION_CLIPS.get_up, { destState: target, destFamily: 'stand', onDone: () => playLoop(target, 0.2) }))
+            playLoop(target, 0.28);
+        } else playLoop(target, 0.3);
       }
     }
 
     window.setState = (next) => {
-      const wasWalking = isMovingState(state);
-      state = next;
-      const walking = isMovingState(state);
-      if (walking) {
-        if (!wasWalking || !walkAction || !walkAction.isRunning()) {
-          resetProceduralPose();
-          startWalkAction(state === 'zoomies' ? 'zoomies' : state === 'sniff_walk' ? 'sniff' : 'walk');
-        } else {
-          walkAction.timeScale = state === 'zoomies' ? 1.75 : state === 'sniff_walk' ? 0.48 : 1.0;
-        }
-      } else if (walkAction && walkAction.isRunning()) {
-        walkAction.fadeOut(0.22);
-      }
+      const raw = normSnake(next);
+      requestedNap = (raw === 'nap' || raw === 'sleep');
+      goTo(next);
     };
-    window.getKaiState = () => state;
+    window.getKaiState = () => curState;
+    window.setSpeed = (dpPerSec) => { speedDp = parseFloat(dpPerSec) || 0; };
+    window.kaiDebug = () => ({
+      ready, state: curState, family: curFamily, clip: curClipName,
+      transitioning: !!transition, oneShot: oneShotState, speedDp,
+      rate: curAction ? +curAction.timeScale.toFixed(2) : 0,
+      clips: [...clipByNorm.values()].map(c => c.name)
+    });
 
-    function applyPose(bone, target, dt, speed = 10) {
-      if (!bone || !rest.has(bone)) return;
-      const cur = currentPose.get(bone) || { f: 0, s: 0, u: 0 };
-      const k = 1 - Math.exp(-dt * speed);
-      cur.f += ((target.f || 0) - cur.f) * k;
-      cur.s += ((target.s || 0) - cur.s) * k;
-      cur.u += ((target.u || 0) - cur.u) * k;
-      currentPose.set(bone, cur);
+    // ---- gaze + ear flicks (only procedural layer left) ----
+    const gazeTarget = new THREE.Vector2(0, 0), gazeCur = new THREE.Vector2(0, 0);
+    let gazeSetAtSec = -10, flickL = 0, flickR = 0;
+    window.setGaze = (x, y) => {
+      gazeTarget.set(Math.max(-1, Math.min(1, x || 0)), Math.max(-1, Math.min(1, y || 0)));
+      gazeSetAtSec = performance.now() / 1000;
+    };
+    window.flickEar = (side) => { if (String(side).toUpperCase() === 'L') flickL = 1; else flickR = 1; };
+    window.addEventListener('pointermove', (e) => { // desktop QA; overlay touches usually go to Kotlin
+      window.setGaze((e.clientX / window.innerWidth) * 2 - 1, (e.clientY / window.innerHeight) * 2 - 1);
+    });
 
-      _q.identity();
-      if (Math.abs(cur.f) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_FWD, cur.f));   // roll / head tilt
-      if (Math.abs(cur.s) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_SIDE, cur.s));  // pitch / play-bow / fold legs
-      if (Math.abs(cur.u) > 1e-5) _q.multiply(_qa.setFromAxisAngle(AXIS_UP, cur.u));    // yaw / tail wag
-      bone.quaternion.copy(rest.get(bone)).premultiply(_q);
+    const _v = new THREE.Vector3(), _qw = new THREE.Quaternion(), _qp = new THREE.Quaternion();
+    const _qTmp = new THREE.Quaternion(), _dq = new THREE.Quaternion();
+    const postPrev = new Map();
+    function undoPostFx() {
+      for (const [bone, prev] of postPrev) {
+        _qTmp.copy(prev).invert();
+        bone.quaternion.premultiply(_qTmp);
+        prev.identity();
+      }
+    }
+    function parentAxis(bone, modelAxis) {
+      kaiRoot.getWorldQuaternion(_qw);
+      _v.copy(modelAxis).applyQuaternion(_qw);
+      bone.parent.getWorldQuaternion(_qp).invert();
+      return _v.applyQuaternion(_qp).normalize();
+    }
+    function applyPostFx(bone, yaw, pitch, roll) {
+      if (!bone || !bone.parent || !kaiRoot) return;
+      _dq.identity();
+      if (Math.abs(yaw) > 1e-5) _dq.multiply(_qTmp.setFromAxisAngle(parentAxis(bone, AXIS_UP), yaw));
+      if (Math.abs(pitch) > 1e-5) _dq.multiply(_qTmp.setFromAxisAngle(parentAxis(bone, AXIS_SIDE), pitch));
+      if (Math.abs(roll) > 1e-5) _dq.multiply(_qTmp.setFromAxisAngle(parentAxis(bone, AXIS_FWD), roll));
+      bone.quaternion.premultiply(_dq);
+      postPrev.set(bone, postPrev.get(bone)?.copy(_dq) || _dq.clone());
+    }
+    function updatePostFx(dt, tSec) {
+      if (!gazeSetAtSec || performance.now() / 1000 - gazeSetAtSec > 1.4) gazeTarget.multiplyScalar(Math.exp(-dt * 1.6));
+      const k = 1 - Math.exp(-dt * 8);
+      gazeCur.x += (gazeTarget.x - gazeCur.x) * k;
+      gazeCur.y += (gazeTarget.y - gazeCur.y) * k;
+      const yaw = gazeCur.x * 0.28, pitch = gazeCur.y * 0.22, roll = gazeCur.x * 0.10;
+      applyPostFx(bones.neck, yaw * 0.55, pitch * 0.55, 0);
+      applyPostFx(bones.head, yaw * 0.45, pitch * 0.45, roll);
+      flickL *= Math.exp(-dt * 6); flickR *= Math.exp(-dt * 6);
+      applyPostFx(bones.earL, 0, 0, Math.sin(tSec * 38) * 0.30 * flickL);
+      applyPostFx(bones.earR, 0, 0, -Math.sin(tSec * 38) * 0.30 * flickR);
     }
 
+    // ---- load model (framing identical to shipped) ----
     new GLTFLoader().load('kai.glb', (gltf) => {
       kaiRoot = new THREE.Group();
       const model = gltf.scene;
-
       const box = new THREE.Box3().setFromObject(model);
       const size = box.getSize(new THREE.Vector3());
       const scale = 1.25 / (Math.max(size.x, size.y, size.z) || 1);
       model.scale.setScalar(scale);
       model.position.y -= new THREE.Box3().setFromObject(model).min.y;
-
       kaiRoot.add(model);
+      kaiRoot.rotation.y = targetYaw;
       scene.add(kaiRoot);
 
-      model.traverse((o) => {
-        if (o.isBone) {
-          b[o.name] = o;
-          rest.set(o, o.quaternion.clone());
-        }
-      });
-
       const pick = (...names) => {
-        for (const n of names) if (b[n]) return b[n];
-        return null;
+        let found = null;
+        model.traverse((o) => { if (!found && o.isBone && names.includes(o.name)) found = o; });
+        return found;
       };
       bones = {
-        hips: pick('hips'),
-        chest: pick('chest'),
-        spine: pick('spine2', 'spine_02'),
-        neck: pick('neck1'),
+        neck: pick('neck', 'neck1', 'neck_01', 'neck.01'),
         head: pick('head'),
-        earL: pick('ear.L', 'ear_L'),
-        earR: pick('ear.R', 'ear_R'),
-        tail1: pick('tail1', 'tail_02'),
-        tail2: pick('tail3', 'tail2'),
-        tail3: pick('tail_03'),
-        clavL: pick('clavicle.L', 'clavicleL'),
-        clavR: pick('clavicle.R', 'clavicleR'),
-        foreL: pick('frontLwr.L', 'frontLwrL'),
-        foreR: pick('frontLwr.R', 'frontLwrR'),
-        wristL: pick('frontHorselink.L', 'frontHorselinkL'),
-        wristR: pick('frontHorselink.R', 'frontHorselinkR'),
-        toeL: pick('frontToe.L', 'frontToeL'),
-        toeR: pick('frontToe.R', 'frontToeR'),
-        rearUprL: pick('rearUpr.L', 'rearUprL'),
-        rearUprR: pick('rearUpr.R', 'rearUprR'),
-        rearLwrL: pick('rearLwr.L', 'rearLwrL'),
-        rearLwrR: pick('rearLwr.R', 'rearLwrR'),
-        rearHockL: pick('rearHorselink.L', 'rearHorselinkL'),
-        rearHockR: pick('rearHorselink.R', 'rearHorselinkR'),
-        rearFootL: pick('rearFoot.L', 'rearFootL'),
-        rearFootR: pick('rearFoot.R', 'rearFootR'),
+        earL: pick('ear.L', 'ear_L'), earR: pick('ear.R', 'ear_R')
       };
+      model.traverse((o) => {
+        if (o.isBone) restPose.set(o, { p: o.position.clone(), q: o.quaternion.clone(), s: o.scale.clone() });
+      });
 
-      if (gltf.animations.length > 0) {
+      for (const c of gltf.animations || []) clipByNorm.set(normClip(c.name), c);
+      console.info('[kai] clips:', [...clipByNorm.values()].map(c => c.name).join(', ') || '(none)');
+      if (gltf.animations && gltf.animations.length) {
         mixer = new THREE.AnimationMixer(model);
-        const clip = gltf.animations.find(a => a.name === 'Walking') || gltf.animations[0];
-        walkAction = mixer.clipAction(clip);
-        walkAction.setLoop(THREE.LoopRepeat, Infinity);
+        mixer.addEventListener('finished', (e) => {
+          if (transition && e.action === transition.action) {
+            const cb = transition.onDone; transition = null;
+            if (oneShotAction === e.action) { oneShotAction = null; oneShotState = null; }
+            if (cb) cb();
+          }
+        });
       }
-
-      // Handle a state that was set while the model was still loading.
-      if (isMovingState(state)) {
-        resetProceduralPose();
-        startWalkAction(state === 'zoomies' ? 'zoomies' : state === 'sniff_walk' ? 'sniff' : 'walk');
-      }
+      ready = true;
       window.kaiModelReady = true;
-    }, undefined, (err) => {
-      console.error('Kai GLB load failed:', err);
-    });
+      const initial = queuedState || canonState(new URLSearchParams(location.search).get('state') || 'idle');
+      queuedState = null;
+      if (mixer) playLoop(initial, 0.01);
+      else { curState = initial; curFamily = FAMILY[initial] || 'stand'; }
+    }, undefined, (err) => console.error('Kai GLB load failed:', err));
 
+    // ---- main loop ----
     const clock = new THREE.Clock();
     function animate() {
       requestAnimationFrame(animate);
       const dt = Math.min(clock.getDelta(), 0.05);
       const t = clock.elapsedTime;
 
-      if (mixer) mixer.update(dt);
-
       if (kaiRoot) {
+        undoPostFx();
+        if (mixer && curAction) { // smooth gait-rate / nap-rate changes
+          const targetRate = desiredRate();
+          curAction.timeScale += (targetRate - curAction.timeScale) * (1 - Math.exp(-dt * 5));
+          if (curState === 'lie') deepNapRate += ((requestedNap ? 0.55 : 1) - deepNapRate) * (1 - Math.exp(-dt * 2));
+        }
+        if (mixer) mixer.update(dt);
+        const nowMs = performance.now();
+        for (let i = fading.length - 1; i >= 0; i--) {
+          if (nowMs >= fading[i].stopAtMs) {
+            const a = fading[i].action;
+            if (a !== curAction && (!transition || a !== transition.action)) a.stop();
+            fading.splice(i, 1);
+          }
+        }
+        if (restResetAt && nowMs >= restResetAt && !curAction) { resetRestPose(); restResetAt = 0; }
+        updatePostFx(dt, t);
         kaiRoot.rotation.y += (targetYaw - kaiRoot.rotation.y) * (1 - Math.exp(-dt * 7));
-
-        const walking = isMovingState(state);
-        let bob = 0;
-        const lowerTarget = lowerTargets[state] || 0;
-        lowerNow += (lowerTarget - lowerNow) * (1 - Math.exp(-dt * 4.5));
-
-        if (!walking || state === 'sniff_walk') {
-          // Relaxed idle defaults. Every bone gets a default so poses blend back to rest.
-          let hips = {};
-          let chest = { s: Math.sin(t * 2) * 0.024 };
-          let spine = { s: Math.sin(t * 2 + 0.4) * 0.010 };
-          let neck = { f: Math.sin(t * 0.8) * 0.018 };
-          let head = { f: Math.sin(t * 0.8) * 0.05, s: -Math.sin(t * 2) * 0.012 };
-          let earL = {};
-          let earR = {};
-          let clavL = {}, clavR = {}, foreL = {}, foreR = {}, wristL = {}, wristR = {}, toeL = {}, toeR = {};
-          let rearUprL = {}, rearUprR = {}, rearLwrL = {}, rearLwrR = {}, rearHockL = {}, rearHockR = {}, rearFootL = {}, rearFootR = {};
-
-          const excited = state === 'happy_greeting' || state === 'airplane_ears' || state === 'tippy_taps';
-          const wagSpeed = excited ? 12 : state === 'head_tilt' ? 6 : 4.5;
-          const wagAmp = state === 'happy_greeting' || state === 'airplane_ears' ? 0.32 : state === 'tippy_taps' ? 0.26 : state === 'head_tilt' ? 0.16 : 0.14;
-
-          // Real V2 tail chain: tail1 -> tail3 -> tail_03, wagged around the up axis.
-          let tail1 = { u: Math.sin(t * wagSpeed) * wagAmp };
-          let tail2 = { u: Math.sin(t * wagSpeed - 0.55) * wagAmp * 1.12 };
-          let tail3 = { u: Math.sin(t * wagSpeed - 1.10) * wagAmp * 1.20 };
-
-          if (state === 'happy_greeting' || state === 'airplane_ears') {
-            // Natural Shiba play-bow: chest dips, head lifts + tilts affectionately, front legs stay planted.
-            chest = { s: 0.165 + Math.sin(t * 5) * 0.022 };
-            spine = { s: -0.035 };
-            head = { s: -0.235 + Math.sin(t * 5) * 0.018, f: Math.sin(t * 3.5) * 0.14 + 0.11, u: Math.sin(t * 1.75) * 0.055 };
-            clavL = { s: -0.15 };
-            clavR = { s: -0.15 };
-            foreL = { s: -0.035 };
-            foreR = { s: -0.035 };
-            earL = { f: Math.sin(t * 6) * 0.035 };
-            earR = { f: -Math.sin(t * 6) * 0.035 };
-            bob = Math.abs(Math.sin(t * 5)) * 0.025;
-          } else if (state === 'tippy_taps') {
-            // Alternating front-paw lifts, folding at shoulder, elbow, wrist and toe.
-            const tapL = Math.max(0, Math.sin(t * 14));
-            const tapR = Math.max(0, -Math.sin(t * 14));
-            chest = { s: 0.035 + Math.sin(t * 7) * 0.012 };
-            spine = { s: -0.012 };
-            clavL = { s: -tapL * 0.20 };
-            foreL = { s: tapL * 0.55 };
-            wristL = { s: tapL * 0.20 };
-            toeL = { s: tapL * 0.16 };
-            clavR = { s: -tapR * 0.20 };
-            foreR = { s: tapR * 0.55 };
-            wristR = { s: tapR * 0.20 };
-            toeR = { s: tapR * 0.16 };
-            head = { f: Math.sin(t * 7) * 0.085, s: -0.055 * Math.max(tapL, tapR), u: Math.sin(t * 3.5) * 0.045 };
-            earL = { f: Math.sin(t * 14) * 0.03 };
-            earR = { f: -Math.sin(t * 14) * 0.03 };
-            bob = Math.abs(Math.sin(t * 14)) * 0.032;
-          } else if (state === 'head_tilt') {
-            // Curious head tilt around the forward axis; no neck bone needed.
-            chest = { s: Math.sin(t * 2) * 0.018, f: 0.045 };
-            spine = { s: 0 };
-            head = { f: 0.32 + Math.sin(t * 1.2) * 0.025, s: -0.055, u: 0.035 };
-            earL = { f: 0.045 };
-            earR = { f: -0.025 };
-            tail1 = { u: Math.sin(t * wagSpeed) * 0.16 };
-            tail2 = { u: Math.sin(t * wagSpeed - 0.55) * 0.18 };
-            tail3 = { u: Math.sin(t * wagSpeed - 1.10) * 0.20 };
-            bob = 0;
-          } else if (state === 'play_bow') {
-            // Deep affectionate bow
-            chest = { s: 0.28 + Math.sin(t * 4) * 0.02 };
-            spine = { s: -0.08 };
-            head = { s: -0.35, f: 0.15 };
-            earL = { f: 0.08 };
-            earR = { f: -0.04 };
-            tail1 = { u: Math.sin(t * 15) * 0.4 };
-            tail2 = { u: Math.sin(t * 15 - 0.5) * 0.45 };
-            tail3 = { u: Math.sin(t * 15 - 1.0) * 0.5 };
-          } else if (state === 'sniff_ground') {
-            // Nose to the floor, tail up, quick little sniffs left and right.
-            chest = { s: 0.18 + Math.sin(t * 3.2) * 0.015 };
-            spine = { s: 0.05 };
-            head = { s: 0.56 + Math.sin(t * 10) * 0.055, u: Math.sin(t * 3.1) * 0.24, f: 0.05 + Math.sin(t * 2.2) * 0.04 };
-            clavL = { s: -0.10 };
-            clavR = { s: -0.10 };
-            foreL = { s: 0.22 };
-            foreR = { s: 0.22 };
-            earL = { f: 0.06 + Math.sin(t * 5) * 0.02 };
-            earR = { f: -0.05 - Math.sin(t * 5) * 0.02 };
-            tail1 = { u: Math.sin(t * 9) * 0.34 + 0.16 };
-            tail2 = { u: Math.sin(t * 9 - 0.5) * 0.38 + 0.14 };
-            tail3 = { u: Math.sin(t * 9 - 1.0) * 0.42 };
-            bob = Math.sin(t * 10) * 0.004;
-          } else if (state === 'sniff_walk') {
-            // Slow, nose-down sniff patrol. Legs come from the baked Walking clip; head/tail overridden here.
-            chest = { s: 0.06 };
-            spine = {};
-            head = { s: 0.54 + Math.sin(t * 9) * 0.05, u: Math.sin(t * 3.4) * 0.18, f: 0.04 };
-            earL = { f: 0.05 };
-            earR = { f: -0.03 };
-            tail1 = { u: Math.sin(t * 8) * 0.30 + 0.24 };
-            tail2 = { u: Math.sin(t * 8 - 0.5) * 0.34 + 0.20 };
-            tail3 = { u: Math.sin(t * 8 - 1.0) * 0.38 };
-            bob = Math.abs(Math.sin(t * 4)) * 0.008;
-          } else if (state === 'nap') {
-            // Curled up on the ground: body sinks, legs tuck/fold, head rests low, slow breathing + ear flicks.
-            const breath = Math.sin(t * 1.35);
-            const twitch = Math.pow(Math.max(0, Math.sin(t * 0.31 + 0.7)), 22);
-            hips = { s: 0.05 };
-            chest = { s: 0.25 + breath * 0.018 };
-            spine = { s: 0.09 + breath * 0.008 };
-            head = { s: 0.36 + breath * 0.012, f: -0.14 + Math.sin(t * 0.42) * 0.015, u: 0.08 };
-            clavL = { s: -0.42 };
-            clavR = { s: -0.42 };
-            foreL = { s: -1.48 };
-            foreR = { s: -1.48 };
-            wristL = { s: 0.78 };
-            wristR = { s: 0.78 };
-            rearUprL = { s: -1.22 };
-            rearUprR = { s: -1.22 };
-            rearLwrL = { s: 1.62 };
-            rearLwrR = { s: 1.62 };
-            rearHockL = { s: -0.82 };
-            rearHockR = { s: -0.82 };
-            earL = { f: -0.12 + twitch * 0.26 };
-            earR = { f: 0.12 - twitch * 0.22 };
-            tail1 = { u: 0.22 + Math.sin(t * 1.1) * 0.05 };
-            tail2 = { u: 0.20 + Math.sin(t * 1.1 - 0.5) * 0.05 };
-            tail3 = { u: 0.18 + Math.sin(t * 1.1 - 1.0) * 0.06 };
-            bob = 0;
-          } else if (state === 'sit') {
-            // Sitting upright on his haunches, looking around, tail sweeping the floor.
-            hips = { s: -0.45 + Math.sin(t * 1.6) * 0.008 };
-            chest = { s: Math.sin(t * 2) * 0.02 };
-            spine = { s: 0.02 };
-            head = { s: 0.16 + Math.sin(t * 1.1) * 0.03, f: Math.sin(t * 0.7) * 0.05, u: Math.sin(t * 0.55) * 0.24 };
-            rearUprL = { s: -1.2 };
-            rearUprR = { s: -1.2 };
-            rearLwrL = { s: 1.8 };
-            rearLwrR = { s: 1.8 };
-            rearHockL = { s: -0.7 };
-            rearHockR = { s: -0.7 };
-            earL = { f: 0.03 + Math.sin(t * 1.1) * 0.02 };
-            earR = { f: -0.03 - Math.sin(t * 1.1) * 0.02 };
-            tail1 = { u: Math.sin(t * 3) * 0.22 + 0.1 };
-            tail2 = { u: Math.sin(t * 3 - 0.5) * 0.25 + 0.1 };
-            tail3 = { u: Math.sin(t * 3 - 1.0) * 0.28 };
-            bob = 0;
-          } else if (state === 'stretch') {
-            // Big morning stretch: front legs slide forward, chest down, tail up.
-            hips = { s: 0.20 };
-            chest = { s: 0.32 + Math.sin(t * 2.6) * 0.02 };
-            spine = { s: -0.09 };
-            head = { s: -0.50 + Math.sin(t * 2.6) * 0.03, f: 0.10 };
-            clavL = { s: -0.48 };
-            clavR = { s: -0.48 };
-            foreL = { s: -0.42 };
-            foreR = { s: -0.42 };
-            earL = { f: -0.05 };
-            earR = { f: 0.05 };
-            tail1 = { u: Math.sin(t * 11) * 0.32 };
-            tail2 = { u: Math.sin(t * 11 - 0.5) * 0.36 };
-            tail3 = { u: Math.sin(t * 11 - 1.0) * 0.40 };
-            bob = 0;
-          } else if (state === 'shake') {
-            // Whole-body shake-off.
-            const w = Math.sin(t * 32);
-            hips = { f: w * 0.14 };
-            chest = { f: -w * 0.22 };
-            spine = { f: w * 0.12 };
-            head = { f: -w * 0.26, s: 0.05 };
-            earL = { f: 0.25 + w * 0.18 };
-            earR = { f: -0.25 + w * 0.18 };
-            tail1 = { u: w * 0.30 };
-            tail2 = { u: w * 0.34 };
-            tail3 = { u: w * 0.38 };
-            bob = Math.abs(w) * 0.008;
-          } else if (state === 'alert') {
-            // Ears up, scanning left and right at whatever made a noise.
-            chest = { s: -0.04 + Math.sin(t * 2) * 0.015 };
-            head = { s: -0.12, u: Math.sin(t * 1.5) * 0.40, f: Math.sin(t * 0.75) * 0.09 };
-            earL = { f: 0.08 + Math.sin(t * 1.5) * 0.03 };
-            earR = { f: -0.05 - Math.sin(t * 1.5) * 0.03 };
-            tail1 = { u: Math.sin(t * 2.4) * 0.12 };
-            tail2 = { u: Math.sin(t * 2.4 - 0.5) * 0.14 };
-            tail3 = { u: Math.sin(t * 2.4 - 1.0) * 0.16 };
-            bob = 0;
-          } else if (state === 'idle' || !state) {
-            neck = { f: Math.sin(t * 0.8) * 0.018 };
-          }
-
-          // Old 26-bone rig compatibility: share a little motion with neck1 if present.
-          if (bones.neck && (state === 'happy_greeting' || state === 'airplane_ears' || state === 'head_tilt' || state === 'tippy_taps')) {
-            neck = { f: (head.f || 0) * 0.35, s: (head.s || 0) * 0.35, u: (head.u || 0) * 0.35 };
-          }
-
-          applyPose(bones.hips, hips, dt, 7);
-          applyPose(bones.chest, chest, dt);
-          applyPose(bones.spine, spine, dt);
-          applyPose(bones.neck, neck, dt);
-          applyPose(bones.head, head, dt, 11);
-          applyPose(bones.earL, earL, dt, 12);
-          applyPose(bones.earR, earR, dt, 12);
-          applyPose(bones.tail1, tail1, dt, 14);
-          applyPose(bones.tail2, tail2, dt, 14);
-          applyPose(bones.tail3, tail3, dt, 14);
-          applyPose(bones.clavL, clavL, dt, 9);
-          applyPose(bones.clavR, clavR, dt, 9);
-          applyPose(bones.foreL, foreL, dt, 9);
-          applyPose(bones.foreR, foreR, dt, 9);
-          applyPose(bones.wristL, wristL, dt, 11);
-          applyPose(bones.wristR, wristR, dt, 11);
-          applyPose(bones.toeL, toeL, dt, 16);
-          applyPose(bones.toeR, toeR, dt, 16);
-          applyPose(bones.rearUprL, rearUprL, dt, 8);
-          applyPose(bones.rearUprR, rearUprR, dt, 8);
-          applyPose(bones.rearLwrL, rearLwrL, dt, 9);
-          applyPose(bones.rearLwrR, rearLwrR, dt, 9);
-          applyPose(bones.rearHockL, rearHockL, dt, 10);
-          applyPose(bones.rearHockR, rearHockR, dt, 10);
-          applyPose(bones.rearFootL, rearFootL, dt, 12);
-          applyPose(bones.rearFootR, rearFootR, dt, 12);
-        } else if (state === 'zoomies') {
-          // Real baked Walking animation at 1.75x drives the legs; Android moves Kai across the screen.
-          bob = Math.abs(Math.sin(t * 16)) * 0.035;
-        }
-
-        if (state === 'walk') {
-          bob = Math.abs(Math.sin(t * 9)) * 0.012;
-        }
-
-        kaiRoot.position.y += ((bob + lowerNow) - kaiRoot.position.y) * (1 - Math.exp(-dt * 9));
       }
-
       renderer.render(scene, camera);
     }
     animate();
