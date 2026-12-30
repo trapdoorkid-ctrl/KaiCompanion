@@ -18,14 +18,9 @@ Android does not allow apps to grant Microphone, overlay or Accessibility permis
 
 ## Use Kai
 
-### Sidebar dashboard (always docked on the right)
-
-- A slim dashboard panel is always visible on the right edge of the screen, with Kai's current activity, mood bar, one-tap actions (**Talk**, **Pet**, **Zoomies**, **Wander**, **Sniff**, **Sit**, **Nap**, **Stretch**, **Open Full Dashboard**, **Send Kai to Sleep**) and a **Device Control** card (**Read Screen**, **Screenshot**, **Scroll Up/Down**, **Back**, **Home**, **Enable Full Control** with a live ON/OFF status line).
-- Tap the orange **paw tab** on the panel's left edge to collapse it into a small edge handle; tap the handle again to slide it back out.
-- **Open Full Dashboard** launches the full-screen dashboard (`dashboard.html`).
-- Kai keeps himself in the area to the left of the sidebar while he wanders.
-
 ### Natural Shiba behaviors
+
+Kai floats over your apps with no sidebar or dashboard — just the Shiba, his speech bubble, and your voice.
 
 - **Tap Kai** -> speak a command.
 - **Double-tap Kai** -> zoomies: trots across the screen fast, with the gait speeding up to match his travel speed.
@@ -52,7 +47,7 @@ Get a free Gemini API key at <https://aistudio.google.com/apikey>, open the **Ka
 
 ### Optional: Full Device Control (Accessibility)
 
-Open the **Kai** app and tap **Enable Full Device Control** (or use the sidebar button), then switch on **Kai** in Accessibility settings. Through Android's Accessibility framework Kai can:
+Open the **Kai** app and tap **Enable Full Device Control**, then switch on **Kai** in Accessibility settings. Through Android's Accessibility framework Kai can:
 
 - **See** the current app: labels, buttons, text fields, scrollable areas, with pixel coordinates; read notifications; take a screenshot (saved to `Pictures/Kai`).
 - **Tap** by label ("tap Sign in") or by coordinates, long-press, **swipe**, **drag**, pinch-zoom, **scroll** any direction.

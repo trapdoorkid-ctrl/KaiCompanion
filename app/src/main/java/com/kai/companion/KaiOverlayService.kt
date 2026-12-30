@@ -23,13 +23,11 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
-import android.provider.Settings
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
@@ -37,7 +35,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.webkit.WebViewAssetLoader
-import org.json.JSONObject
 import java.util.Locale
 import java.util.Random
 import java.util.concurrent.CountDownLatch
@@ -84,14 +81,6 @@ class KaiOverlayService : Service() {
     private var screenW = 0
     private var screenH = 0
 
-    // Sidebar dashboard
-    private var sidebarWeb: WebView? = null
-    private var sidebarParams: WindowManager.LayoutParams? = null
-    private var sidebarAnim: ValueAnimator? = null
-    private var sidebarCollapsed = false
-    private var sidebarWidth = 0
-    private var handleWidth = 0
-
     // Natural behavior engine
     private val random = Random()
     private var lastTouchAt = 0L
@@ -100,7 +89,6 @@ class KaiOverlayService : Service() {
     private var zoomies = false
     private var dragging = false
     private var behavior = "idle"
-    private var currentActivity = "Idle"
     private var behaviorUntil = 0L
     private var nextIdleDecisionAt = 0L
     private var behaviorToken = 0
@@ -134,7 +122,6 @@ class KaiOverlayService : Service() {
         lastTouchAt = System.currentTimeMillis()
         nextIdleDecisionAt = lastTouchAt + 7000
         setupOverlay()
-        setupSidebar()
         mainHandler.postDelayed(behaviorRunnable, 2500)
     }
 
@@ -143,22 +130,11 @@ class KaiOverlayService : Service() {
         density = dm.density
         screenW = dm.widthPixels
         screenH = dm.heightPixels
-        handleWidth = (26 * density).toInt()
-        sidebarWidth = minOf((screenW * 0.42f).toInt(), (220 * density).toInt())
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         refreshMetrics()
-        val p = sidebarParams ?: return
-        p.width = sidebarWidth
-        p.x = if (sidebarCollapsed) screenW - handleWidth else screenW - sidebarWidth
-        val wv = sidebarWeb
-        if (wv != null && wv.parent != null) {
-            try {
-                wm.updateViewLayout(wv, p)
-            } catch (_: Exception) {}
-        }
         params.x = params.x.coerceIn(0, (screenW - params.width).coerceAtLeast(0))
         params.y = params.y.coerceIn(0, (screenH - params.height).coerceAtLeast(0))
         safeUpdateLayout()
@@ -170,7 +146,7 @@ class KaiOverlayService : Service() {
         nm.createNotificationChannel(NotificationChannel(chId, "Kai Companion", NotificationManager.IMPORTANCE_LOW))
         val notif = NotificationCompat.Builder(this, chId)
             .setContentTitle("Kai is hanging out")
-            .setContentText("Tap Kai to talk, double-tap for zoomies. Dashboard is on the right.")
+            .setContentText("Tap Kai to talk, double-tap for zoomies.")
             .setSmallIcon(android.R.drawable.sym_def_app_icon)
             .build()
         startForeground(101, notif)
@@ -289,219 +265,6 @@ class KaiOverlayService : Service() {
                 else "Woof! Tap me to talk. Add a free Gemini key in Kai for smart replies."
             )
         }, 1600)
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun setupSidebar() {
-        val p = WindowManager.LayoutParams(
-            sidebarWidth, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = screenW - sidebarWidth
-            y = 0
-        }
-        sidebarParams = p
-
-        val web = WebView(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            addJavascriptInterface(object {
-                @JavascriptInterface
-                fun action(name: String) {
-                    mainHandler.post { this@KaiOverlayService.handleSidebarAction(name) }
-                }
-
-                @JavascriptInterface
-                fun toggle() {
-                    mainHandler.post { this@KaiOverlayService.toggleSidebar() }
-                }
-            }, "KaiSidebar")
-            webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
-                }
-
-                override fun onPageFinished(view: WebView, url: String) {
-                    view.evaluateJavascript(
-                        "window.setSidebarCollapsed && window.setSidebarCollapsed(" + (if (sidebarCollapsed) "true" else "false") + ")",
-                        null
-                    )
-                    pushStatus()
-                }
-            }
-            loadUrl("https://appassets.androidplatform.net/assets/sidebar.html")
-        }
-        sidebarWeb = web
-        wm.addView(web, p)
-    }
-
-    private fun pushStatus() {
-        val controlOn = KaiAccessibilityService.instance != null
-        val js = "window.updateSidebarStatus && window.updateSidebarStatus(" +
-            JSONObject.quote(currentActivity) + "," + JSONObject.quote(behavior) + "," +
-            (if (controlOn) "true" else "false") + ")"
-        sidebarWeb?.evaluateJavascript(js, null)
-    }
-
-    private fun toggleSidebar() {
-        setSidebarCollapsed(!sidebarCollapsed)
-    }
-
-    private fun setSidebarCollapsed(collapsed: Boolean) {
-        sidebarCollapsed = collapsed
-        val p = sidebarParams ?: return
-        val targetX = if (collapsed) screenW - handleWidth else screenW - sidebarWidth
-        sidebarAnim?.cancel()
-        if (!collapsed) {
-            sidebarWeb?.evaluateJavascript("window.setSidebarCollapsed && window.setSidebarCollapsed(false)", null)
-            nudgeKaiIntoView()
-        }
-        val anim = ValueAnimator.ofInt(p.x, targetX).apply {
-            duration = 280
-            interpolator = AccelerateDecelerateInterpolator()
-            addUpdateListener { va ->
-                p.x = va.animatedValue as Int
-                val wv = sidebarWeb
-                if (wv != null && wv.parent != null) {
-                    try {
-                        wm.updateViewLayout(wv, p)
-                    } catch (_: Exception) {}
-                }
-            }
-        }
-        anim.addListener(object : AnimatorListenerAdapter() {
-            override fun onAnimationEnd(animation: Animator) {
-                if (collapsed) {
-                    sidebarWeb?.evaluateJavascript("window.setSidebarCollapsed && window.setSidebarCollapsed(true)", null)
-                }
-                p.x = targetX
-                val wv = sidebarWeb
-                if (wv != null && wv.parent != null) {
-                    try {
-                        wm.updateViewLayout(wv, p)
-                    } catch (_: Exception) {}
-                }
-            }
-        })
-        sidebarAnim = anim
-        anim.start()
-    }
-
-    private fun nudgeKaiIntoView() {
-        val maxX = wanderMaxX()
-        if (params.x <= maxX) return
-        behaviorToken++
-        moveAnim?.cancel()
-        moveAnim = null
-        if (behavior == "walk" || behavior == "sniff_walk") {
-            behavior = "idle"
-            currentActivity = "Idle"
-            runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
-            pushStatus()
-        }
-        val sx = params.x
-        ValueAnimator.ofInt(sx, maxX).apply {
-            duration = 340
-            interpolator = AccelerateDecelerateInterpolator()
-            addUpdateListener { va ->
-                params.x = va.animatedValue as Int
-                safeUpdateLayout()
-            }
-        }.start()
-    }
-
-    private fun handleSidebarAction(name: String) {
-        val now = System.currentTimeMillis()
-        lastTouchAt = now
-        when (name) {
-            // Device control (same pipeline as voice commands)
-            "read_screen" -> voiceTextCommand("read my screen")
-            "screenshot" -> voiceTextCommand("take a screenshot")
-            "home" -> voiceTextCommand("go home")
-            "back" -> voiceTextCommand("go back")
-            "scroll_up" -> voiceTextCommand("scroll up")
-            "scroll_down" -> voiceTextCommand("scroll down")
-            "full_control" -> {
-                if (KaiAccessibilityService.instance != null) {
-                    showBubble("Full Device Control is ON — Kai can tap, swipe, scroll and type for you. Try: \"tap ...\", \"scroll down\", \"type ...\".")
-                } else {
-                    showBubble("Turn on Kai under Installed apps in Accessibility settings, then press Back — Kai will be able to control the phone.")
-                    try {
-                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Exception) {}
-                }
-            }
-            "talk" -> startListening()
-            "pet" -> petKai()
-            "zoomies" -> {
-                cancelForSidebar()
-                triggerScreenZoomies()
-            }
-            "nap" -> {
-                cancelForSidebar()
-                setBehavior("nap", "Curled up napping")
-                behaviorUntil = now + 24000 + random.nextInt(16000)
-                playSound("sigh")
-            }
-            "sniff" -> {
-                cancelForSidebar()
-                startWander(now, true)
-            }
-            "walk" -> {
-                cancelForSidebar()
-                startWander(now, false)
-            }
-            "sit" -> {
-                cancelForSidebar()
-                setBehavior("sit", "Sitting and watching")
-                behaviorUntil = now + 9000
-                playSound("pant_soft")
-            }
-            "stretch" -> {
-                cancelForSidebar()
-                setBehavior("stretch", "Having a big stretch")
-                behaviorUntil = now + 2400
-                playSound("sigh")
-            }
-            "dashboard" -> {
-                try {
-                    startActivity(Intent(this, DashboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                } catch (_: Exception) {}
-            }
-            "sleep" -> stopSelf()
-            "toggle" -> toggleSidebar()
-        }
-    }
-
-    private fun cancelForSidebar() {
-        behaviorToken++
-        moveAnim?.cancel()
-        moveAnim = null
-        zoomies = false
-        zoomiesAnim?.cancel()
-        zoomiesAnim = null
-        try {
-            speechRecognizer?.cancel()
-        } catch (_: Exception) {}
-        listening = false
-        thinking = false
-        nextIdleDecisionAt = System.currentTimeMillis() + 60000
-    }
-
-    private fun petKai() {
-        val now = System.currentTimeMillis()
-        cancelForSidebar()
-        lastTouchAt = now
-        behavior = "petting"
-        currentActivity = "Getting pets"
-        runJs("window.setFacing(0); window.setState('happy_greeting'); window.setSpeed(0); window.playKaiSound('whine_happy');")
-        showBubble("*happy tail wags*")
-        behaviorUntil = now + 3200
-        pushStatus()
     }
 
     // ---------------- Confirmation prompt for destructive taps ----------------
@@ -643,16 +406,12 @@ class KaiOverlayService : Service() {
 
     // ---------------- Natural behavior engine ----------------
 
-    private fun wanderMaxX(): Int {
-        val visibleRight = if (sidebarCollapsed) screenW - handleWidth else screenW - sidebarWidth
-        return (visibleRight - params.width).coerceAtLeast(0)
-    }
+    private fun wanderMaxX(): Int =
+        (screenW - params.width).coerceAtLeast(0)
 
-    private fun setBehavior(state: String, activity: String) {
+    private fun setBehavior(state: String) {
         behavior = state
-        currentActivity = activity
         runJs("window.setState('$state'); window.setSpeed(0);")
-        pushStatus()
     }
 
     private fun playSound(type: String) {
@@ -668,9 +427,7 @@ class KaiOverlayService : Service() {
             moveAnim?.cancel()
             moveAnim = null
             behavior = "idle"
-            currentActivity = "Idle"
             runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
-            pushStatus()
         }
     }
 
@@ -683,7 +440,7 @@ class KaiOverlayService : Service() {
             if (now >= behaviorUntil) {
                 if (behavior == "nap") {
                     // Wake up with a big stretch, then wander off.
-                    setBehavior("stretch", "Stretching awake")
+                    setBehavior("stretch")
                     playSound("sigh")
                     behaviorUntil = now + 2300
                 } else {
@@ -707,11 +464,9 @@ class KaiOverlayService : Service() {
         moveAnim = null
         val now = System.currentTimeMillis()
         behavior = "idle"
-        currentActivity = "Idle"
         if (faceFront) runJs("window.setFacing(0); window.setState('idle'); window.setSpeed(0);")
         else runJs("window.setState('idle'); window.setSpeed(0);")
         nextIdleDecisionAt = now + delayMs
-        pushStatus()
     }
 
     private fun chooseNextBehavior(now: Long) {
@@ -721,14 +476,14 @@ class KaiOverlayService : Service() {
                 // Curl up and nap
                 behaviorToken++
                 moveAnim?.cancel(); moveAnim = null
-                setBehavior("nap", "Curled up napping")
+                setBehavior("nap")
                 behaviorUntil = now + 20000 + random.nextInt(22000)
                 playSound("sigh")
             }
             roll < 34 -> {
                 behaviorToken++
                 moveAnim?.cancel(); moveAnim = null
-                setBehavior("sit", "Sitting and watching")
+                setBehavior("sit")
                 behaviorUntil = now + 5000 + random.nextInt(6000)
                 playSound("pant_soft")
             }
@@ -737,21 +492,21 @@ class KaiOverlayService : Service() {
             roll < 88 -> {
                 behaviorToken++
                 moveAnim?.cancel(); moveAnim = null
-                setBehavior("stretch", "Having a big stretch")
+                setBehavior("stretch")
                 behaviorUntil = now + 2000 + random.nextInt(800)
                 playSound("sigh")
             }
             roll < 94 -> {
                 behaviorToken++
                 moveAnim?.cancel(); moveAnim = null
-                setBehavior("shake", "Shaking off")
+                setBehavior("shake")
                 behaviorUntil = now + 1400
                 playSound("huff_sass")
             }
             else -> {
                 behaviorToken++
                 moveAnim?.cancel(); moveAnim = null
-                setBehavior("alert", "Listening to something")
+                setBehavior("alert")
                 behaviorUntil = now + 2500 + random.nextInt(1500)
                 playSound("huff_sass")
             }
@@ -786,7 +541,7 @@ private fun startWander(now: Long, sniffMode: Boolean) {
         val dist = hypot(dx.toDouble(), dy.toDouble())
         if (dist < 4.0) {
             behaviorToken++
-            setBehavior("sniff_ground", "Sniffing something interesting")
+            setBehavior("sniff_ground")
             behaviorUntil = now + 2600 + random.nextInt(2200)
             playSound("sniff")
             return
@@ -825,10 +580,8 @@ private fun startWander(now: Long, sniffMode: Boolean) {
         moveAnim?.cancel()
         moveAnim = null
         behavior = if (sniffMode) "sniff_walk" else "walk"
-        currentActivity = if (sniffMode) "Sniffing around" else "Going for a stroll"
         runJs("window.setState('$behavior');")
         if (sniffMode) playSound("sniff")
-        pushStatus()
 
         var lastX = curX
         var lastY = curY
@@ -873,12 +626,12 @@ private fun startWander(now: Long, sniffMode: Boolean) {
         val roll = random.nextInt(100)
         when {
             sniffMode || roll < 55 -> {
-                setBehavior("sniff_ground", "Sniffing something interesting")
+                setBehavior("sniff_ground")
                 behaviorUntil = now + 2400 + random.nextInt(2600)
                 playSound("sniff")
             }
             roll < 75 -> {
-                setBehavior("alert", "Watching the screen")
+                setBehavior("alert")
                 behaviorUntil = now + 2200 + random.nextInt(1600)
                 playSound("huff_sass")
             }
@@ -920,10 +673,8 @@ private fun triggerScreenZoomies() {
         thinking = false
         zoomies = true
         behavior = "zoomies"
-        currentActivity = "Zoomies!"
-        pushStatus()
 
-        // A rounded-rectangle lap around the free area left of the sidebar:
+        // A rounded-rectangle lap around the screen:
         // burst acceleration, fast middle, skidding stop back at the start.
         val l = (14 * density).toFloat()
         val r = wanderMaxX().coerceAtLeast((l + 10 * density).toInt()).toFloat()
@@ -1012,7 +763,7 @@ private fun triggerScreenZoomies() {
                     syncGaitStop()
                     val now = System.currentTimeMillis()
                     lastTouchAt = now
-                    setBehavior("idle", "Idle")
+                    setBehavior("idle")
                     runJs("window.setFacing(0);")
                     nextIdleDecisionAt = now + 4500 + random.nextInt(2500)
                 }
@@ -1032,10 +783,8 @@ private fun triggerScreenZoomies() {
         listening = true
         thinking = false
         behavior = "listening"
-        currentActivity = "Listening..."
         runJs("window.setFacing(0); window.setState('head_tilt'); window.playKaiSound('bark_excited');")
         showBubble("Listening...")
-        pushStatus()
 
         mainHandler.post {
             try {
@@ -1052,9 +801,7 @@ private fun triggerScreenZoomies() {
                             lastTouchAt = System.currentTimeMillis()
                             nextIdleDecisionAt = lastTouchAt + 7000
                             behavior = "idle"
-                            currentActivity = "Idle"
                             runJs("window.setState('idle'); window.setSpeed(0);")
-                            pushStatus()
                         }
                     }
                     override fun onError(error: Int) {
@@ -1064,9 +811,7 @@ private fun triggerScreenZoomies() {
                         lastTouchAt = now
                         nextIdleDecisionAt = now + 7000
                         behavior = "idle"
-                        currentActivity = "Idle"
                         runJs("window.setState('happy_greeting'); window.setSpeed(0);")
-                        pushStatus()
                         showBubble("Tap me anytime to talk!")
                     }
                     override fun onReadyForSpeech(p0: Bundle?) {}
@@ -1089,22 +834,10 @@ private fun triggerScreenZoomies() {
     private fun handleQuery(text: String) {
         thinking = true
         behavior = "thinking"
-        currentActivity = "Thinking..."
-        pushStatus()
         showBubble("...")
         // Tools (gestures, screenshot, confirmation prompt) must never run
         // on the main thread, so all command work happens in the background.
         Thread { mainHandler.post { respond(computeReply(text)) } }.start()
-    }
-
-    /** Sidebar device-control buttons reuse the exact voice pipeline. */
-    private fun voiceTextCommand(phrase: String) {
-        thinking = true
-        behavior = "thinking"
-        currentActivity = "Working..."
-        pushStatus()
-        showBubble("...")
-        Thread { mainHandler.post { respond(computeReply(phrase)) } }.start()
     }
 
     /** Background thread: offline commands when no key, else the Gemini agent loop. */
@@ -1151,9 +884,7 @@ private fun triggerScreenZoomies() {
             triggerScreenZoomies()
         } else {
             behavior = "idle"
-            currentActivity = "Idle"
             runJs("window.setState('$mood'); window.setSpeed(0); window.playKaiSound('${soundForMood(mood)}');")
-            pushStatus()
         }
         showBubble(reply.text)
         mainHandler.postDelayed({ if (behavior == "idle" && !thinking && !listening) runJs("window.setState('idle'); window.setSpeed(0);") }, 5000)
@@ -1191,10 +922,6 @@ private fun triggerScreenZoomies() {
         mainHandler.removeCallbacksAndMessages(null)
         moveAnim?.cancel()
         zoomiesAnim?.cancel()
-        sidebarAnim?.cancel()
-        try {
-            sidebarWeb?.let { if (it.parent != null) wm.removeView(it) }
-        } catch (_: Exception) {}
         try {
             wm.removeView(container)
         } catch (_: Exception) {}

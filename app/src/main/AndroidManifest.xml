@@ -32,11 +32,6 @@
         </activity>
 
         <activity
-            android:name=".DashboardActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Material3.Dark.NoActionBar" />
-
-        <activity
             android:name=".BirthdayActivity"
             android:exported="false"
             android:screenOrientation="portrait"
